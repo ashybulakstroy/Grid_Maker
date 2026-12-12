@@ -88,7 +88,7 @@ def mask_rules(mask, axis):
         polynomial = np.polynomial.Polynomial.fit(sx, sy, 2)
         residual = np.abs(sy - polynomial(sx))
         keep = residual <= max(2.0, 3 * np.median(residual))
-        if keep.sum() >= 5:
+        if not keep.all() and keep.sum() >= 5:
             polynomial = np.polynomial.Polynomial.fit(sx[keep], sy[keep], 2)
         # Extend at the tangent to the observed trace, not the quadratic.
         knots = np.unique(np.r_[0, np.linspace(x, x+w-1, 21), width-1])
@@ -229,20 +229,29 @@ def refine_rule(gray, rule, scale, start, stop, crossings):
     valid = np.all(np.abs(positions[:, None]-np.asarray(crossings)) > 4, axis=1)
     if valid.sum() < 12:
         return rule
-    contrast = np.clip(contrast, -12, 28)
-    aggregate = (contrast[:, valid] > 3).mean(axis=1) - .012*np.abs(offsets)
-    best_index = int(np.argmax(aggregate))
+    # Reuse threshold votes for the global and local boundary shifts.
+    indices = np.flatnonzero(valid)
+    votes = contrast[:, indices] > 3
+    support_by_shift = votes.mean(axis=1)
+    best_index = int(np.argmax(support_by_shift - .012*np.abs(offsets)))
     global_shift = offsets[best_index]
-    support = float((contrast[best_index, valid] > 3).mean())
-    knot_positions = []
-    deltas = []
-    for take in np.array_split(np.flatnonzero(valid), min(10, max(2, round((stop-start)/50)))):
-        local = (contrast[:, take] > 3).mean(axis=1) - .055*np.abs(offsets-global_shift)
-        best = int(np.argmax(local))
-        if len(take) >= 6 and local[best] > .36:
-            knot_positions.append(float(np.median(positions[take])))
-            deltas.append(float(offsets[best]))
+    support = float(support_by_shift[best_index])
     if support >= .33:
+        # Same contiguous groups as array_split. Positions are monotonic,
+        # so each median is the mean of the two central samples.
+        n = min(10, max(2, round((stop-start)/50)))
+        size, extra = divmod(len(indices), n)
+        groups = np.arange(n)
+        starts = groups*size + np.minimum(groups, extra)
+        lengths = size + (groups < extra)
+        local = np.add.reduceat(votes, starts, axis=1) / lengths
+        local -= .055*np.abs(offsets-global_shift)[:, None]
+        best = local.argmax(axis=0)
+        take = (lengths >= 6) & (local[best, groups] > .36)
+        mid = starts + lengths//2
+        knots = (positions[indices[mid]] + positions[indices[mid-(lengths%2 == 0)]])*.5
+        knot_positions = knots[take]
+        deltas = offsets[best[take]]
         delta = (np.interp(rule.knots, knot_positions, deltas)
                  if len(knot_positions) >= 2 else global_shift)
         return Rule(rule.axis, rule.knots, rule.curve + delta, rule.start, rule.stop,
@@ -417,6 +426,21 @@ def polygon_grid(rows, rails):
         x = np.array([r.at(pos) for r, pos in zip(rails, y.T)]).T
     if np.any(np.diff(x, axis=1) < 4) or np.any(np.diff(y, axis=0) < 5):
         return []
+    if all(row.source not in ("fold_ridge_traced", "header_ridge_recovered") for row in rows):
+        # Sample all cells in one pass, retaining the original winding and
+        # separate forward/backward linspace rounding for each side.
+        cells = np.empty((len(rows)-1, len(rails)-1, 32, 2))
+        cells[:, :, :9, 0] = np.linspace(x[:-1,:-1], x[:-1,1:], 9, axis=-1)
+        cells[:, :, 16:25, 0] = np.linspace(x[1:,1:], x[1:,:-1], 9, axis=-1)
+        cells[:, :, 9:16, 1] = np.linspace(y[:-1,1:], y[1:,1:], 9, axis=-1)[:,:,1:-1]
+        cells[:, :, 25:, 1] = np.linspace(y[1:,:-1], y[:-1,:-1], 9, axis=-1)[:,:,1:-1]
+        for j in range(len(rows)-1):
+            cells[j,:,:9,1] = rows[j].at(cells[j,:,:9,0])
+            cells[j,:,16:25,1] = rows[j+1].at(cells[j,:,16:25,0])
+        for i in range(len(rails)-1):
+            cells[:,i,9:16,0] = rails[i+1].at(cells[:,i,9:16,1])
+            cells[:,i,25:,0] = rails[i].at(cells[:,i,25:,1])
+        return list(cells.reshape(-1,32,2))
     cells = []
     for j in range(len(rows)-1):
         for i in range(len(rails)-1):
@@ -435,6 +459,17 @@ def map_cells(cells, roi, rotation, shape):
     x0, y0, x1, y1 = roi
     w, h = x1-x0, y1-y0
     ow, oh = (h, w) if rotation % 2 else (w, h)
+    if len(cells) and all(len(cell) == len(cells[0]) for cell in cells):
+        pts = np.asarray(cells)
+        x = (pts[...,0]+.5)*ow/shape[1]-.5
+        y = (pts[...,1]+.5)*oh/shape[0]-.5
+        if rotation == 1:
+            x, y = w-1-y, x
+        elif rotation == 2:
+            x, y = w-1-x, h-1-y
+        elif rotation == 3:
+            x, y = y, h-1-x
+        return np.stack((np.clip(x,0,w-1)+x0, np.clip(y,0,h-1)+y0), axis=-1).tolist()
     mapped = []
     for cell in cells:
         x = (cell[:,0]+.5)*ow/shape[1]-.5
