@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 import time
+from contextlib import contextmanager
 
 import cv2
 import numpy as np
@@ -141,20 +142,38 @@ class LongReceiptFallback:
         return result
 
 
+def add_grid_options(parser):
+    parser.add_argument("--fast-grid", action=argparse.BooleanOptionalAction, default=True,
+                        help="Screen for printed geometry first (default). --no-fast-grid uses original CPU solver.")
+    parser.add_argument("--cpu", action="store_true", help="Disable DirectML for PicoDet")
+
+
+@contextmanager
+def grid_runner(*, fast_grid=True, cpu=False):
+    """Keep models and the optional DirectML worker alive across receipt images."""
+    from fast_receipt_grid import AutoDetector, solve_routed
+    detector = AutoDetector(cpu=cpu) if fast_grid else ReceiptValidator(allow_spinning=False)
+    try:
+        yield (solve_routed if fast_grid else solve), detector
+    finally:
+        if fast_grid:
+            detector.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("photo",type=Path)
     parser.add_argument("--refine-folds",action="store_true")
-    parser.add_argument("--fast-grid", action="store_true",
-                        help="Try screened four-column geometry before U-Net")
+    add_grid_options(parser)
     args = parser.parse_args()
     cv2.setNumThreads(4)
+    with grid_runner(fast_grid=args.fast_grid, cpu=args.cpu) as (solver, detector):
+        run_photo(parser, args, solver, detector)
+
+
+def run_photo(parser, args, solver, detector):
     paper_model = FairScanPaper()
-    solver, detector_type = solve, ReceiptValidator
-    if args.fast_grid:
-        from fast_receipt_grid import solve_routed, FastDetector
-        solver, detector_type = solve_routed, FastDetector
-    detector,segmenter = detector_type(allow_spinning=False),model()
+    segmenter = model()
     blank = np.full((256,192,3),255,np.uint8)
     paper_model.locate(blank)
     detector.table(blank)

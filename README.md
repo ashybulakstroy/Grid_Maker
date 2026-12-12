@@ -50,6 +50,29 @@ lock-файл и нужны для FairScan.
   <https://github.com/pynicolas/fairscan-segmentation-model/releases> (GPL-3.0)
   и сохраняется под именем `models/receipt_detectors/fairscan.pt`.
 
+## Гибридный режим (Windows)
+
+Для установки после загрузки моделей запустите из корня проекта:
+
+```bat
+.venv\Scripts\python.exe scripts\setup_directml.py
+```
+
+Скрипт кладёт сборку DirectML 1.24.4 в `.venv/grid-directml` вне
+`site-packages` и создаёт две части PicoDet в `models/directml`.
+При изменении исходных весов требуется заново проверить точки разделения.
+Оба штатных запуска (CLI и пакетный) по умолчанию используют быстрый режим
+и пытаются подключить гибрид. Один фоновый процесс на пакет выполняет
+вычисление признаков PicoDet на GPU и декодирование рамок на CPU.
+В основном процессе остаются U-Net на CPU, геометрия и FairScan.
+В отсутствие DirectML, при ошибке процесса или вырожденных рамках
+детектор переключается на CPU и обрабатывает тот же кадр.
+
+- `picodet_backend` в JSON — `directml_features_cpu_boxes` либо `cpu`.
+- `picodet_fallback` — причина аварийного возврата на CPU (если был).
+- `--cpu` — быстрый алгоритм без запуска DirectML.
+- `--no-fast-grid` — исходный CPU-маршрут без предварительного отбора.
+
 ## Быстрый режим
 
 `.venv\Scripts\python.exe App\grid\long_receipt_grid.py --fast-grid "путь к фото"`

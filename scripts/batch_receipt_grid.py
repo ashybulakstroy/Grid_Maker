@@ -20,7 +20,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "App" / "grid"))
 
-from long_receipt_grid import FairScanPaper, LongReceiptFallback  # noqa: E402
+from long_receipt_grid import FairScanPaper, LongReceiptFallback, add_grid_options, grid_runner  # noqa: E402
 from receipt_grid_pipeline import elapsed, model, solve  # noqa: E402
 from receipt_roi_validator import ReceiptValidator  # noqa: E402
 
@@ -90,6 +90,7 @@ def build_html(rows, meta):
         paper = r.get("paper")
         stat = (
             f"state: {esc(str(r.get('state')))} · route: {esc(str(r.get('route')))} · "
+            f"PicoDet: {esc(r.get('picodet_backend','cpu'))} · "
             f"строк: {r.get('row_count', 0)} · столбцов: {r.get('columns', 0)} · "
             f"ячеек: {len(r.get('cells', []))} · {row['total_ms']:.0f} мс"
         )
@@ -105,6 +106,10 @@ def build_html(rows, meta):
             f"<article><h2>{esc(row['case'])}</h2>"
             f"<p>{stat}</p><p>reasons: {esc(reasons)}</p>"
             f"<img loading='lazy' alt='{esc(row['case'])}' src='data:image/jpeg;base64,{row['image']}'>"
+            f"<p>Вариант {esc(r.get('route',''))}. Розовый — ячейки Grid Maker. "
+            f"Оранжевый — печатные линии ({'геометрия' if r.get('route')=='geometry' else 'U-Net'}). "
+            "Голубой — область PicoDet или FairScan. Зелёный — контур бумаги FairScan. "
+            "Линии могут перекрываться.</p>"
             f"<table><tr><th>Поле</th><th>Значение</th></tr>"
             f"<tr><td>SHA-256</td><td><code>{esc(row['sha256'])}</code></td></tr>"
             f"<tr><td>Размер</td><td>{row['width']} × {row['height']}</td></tr>"
@@ -114,10 +119,10 @@ def build_html(rows, meta):
         )
     legend = (
         "<section><h2>Легенда</h2><ul>"
-        "<li><span style='color:#ff00ff'>■</span> <b>Ячейки сетки</b> — найденные ячейки товарной таблицы (вариант маршрута указан в карточке: PicoDet→UNet или FairScan→UNet).</li>"
-        "<li><span style='color:#ffa000'>■</span> <b>ROI</b> — прямоугольник области обработки (стол/чек).</li>"
+        "<li><span style='color:#ff00ff'>■</span> <b>Ячейки сетки</b> — найденные ячейки товарной таблицы.</li>"
+        "<li><span style='color:#00a0ff'>■</span> <b>ROI</b> — прямоугольник области обработки (стол/чек).</li>"
         "<li><span style='color:#00be00'>■</span> <b>Контур бумаги</b> — оценка границ чека моделью FairScan (если маршрут её использовал).</li>"
-        "<li><span style='color:#008cff'>■</span> <b>Печатные линии</b> — линии сетки (строки/столбцы).</li>"
+        "<li><span style='color:#ff8c00'>■</span> <b>Печатные линии</b> — линии сетки (строки/столбцы).</li>"
         "</ul><p>Линии разных цветов могут перекрываться. Цвета наложены поверх исходного фото для наглядности; "
         "отсутствие линий означает, что сетка не построена или ячейки не найдены.</p></section>"
     )
@@ -148,6 +153,7 @@ def main():
     parser.add_argument("--limit", type=int, default=0, help="обработать только N первых (0 = все)")
     parser.add_argument("--report", type=Path, default=ROOT / "reports" / "пакет_чеков_сетка.html")
     parser.add_argument("--data", type=Path, default=ROOT / "reports" / "пакет_чеков_сетка_данные.json")
+    add_grid_options(parser)
     args = parser.parse_args()
 
     base = args.base
@@ -159,8 +165,14 @@ def main():
 
     cv2.setNumThreads(4)
     load_start = time.perf_counter()
+    with grid_runner(fast_grid=args.fast_grid, cpu=args.cpu) as (solver, detector):
+        run_batch(args, cases, load_start, solver, detector)
+
+
+def run_batch(args, cases, load_start, solver, detector):
+    base = args.base
     paper_model = FairScanPaper()
-    detector, segmenter = ReceiptValidator(allow_spinning=False), model()
+    segmenter = model()
     blank = np.full((256, 192, 3), 255, np.uint8)
     paper_model.locate(blank)
     detector.table(blank)
@@ -174,7 +186,7 @@ def main():
             print(f"[{idx}/{len(cases)}] {case['case']} SKIP (decode)", flush=True)
             continue
         read_ms = elapsed(begin)
-        solved = solve(
+        solved = solver(
             image, detector, segmenter, begin=begin,
             missing_table_fallback=LongReceiptFallback(paper_model),
         )
@@ -194,7 +206,7 @@ def main():
     meta = {
         "base": str(base), "unique": len(cases), "load_ms": load_ms,
         "total_ms": elapsed(total_start),
-        "command": f"{sys.executable} {Path(__file__).name} {base}",
+        "command": f"{sys.executable} {Path(__file__).name} {base}" + (" --cpu" if args.cpu else "") + (" --no-fast-grid" if not args.fast_grid else ""),
     }
     args.data.parent.mkdir(parents=True, exist_ok=True)
     args.data.write_text(json.dumps({"meta": meta, "rows": rows}, ensure_ascii=False, indent=2),

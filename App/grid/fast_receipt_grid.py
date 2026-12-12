@@ -1,4 +1,4 @@
-"""Optional upright four-column path. Fall back to the standard solver on uncertainty."""
+"""Upright four-column path. Fall back to the standard solver on uncertainty."""
 import time
 
 import cv2
@@ -25,6 +25,38 @@ class FastDetector(ReceiptValidator):
         })
         return [{"score": float(v[1]), "xyxy": v[2:6].tolist()}
                 for v in pred[:int(count[0])] if int(v[0]) == 0 and v[1] >= .5]
+
+
+class AutoDetector(FastDetector):
+    """Reuse one GPU worker per batch. A failed worker stays disabled for the batch."""
+    def __init__(self, cpu=False):
+        self.fallback_reason = None
+        self.backend = 'cpu'
+        if not cpu:
+            try:
+                from hybrid_picodet import HybridSession
+                self.session = HybridSession()
+                self.backend = 'directml_features_cpu_boxes'
+                return
+            except (OSError, RuntimeError, ImportError, ValueError) as exc:
+                self.fallback_reason = str(exc)
+        super().__init__(allow_spinning=False)
+
+    def table(self, im):
+        if self.backend == 'cpu':
+            return super().table(im)
+        try:
+            return super().table(im)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.fallback_reason = str(exc)
+            self.close()
+            super().__init__(allow_spinning=False)
+            return super().table(im)
+
+    def close(self):
+        if self.backend != 'cpu':
+            self.session.close()
+            self.backend = 'cpu'
 
 
 class _Detected:
@@ -145,6 +177,10 @@ def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallba
                                 missing_table_fallback=missing_table_fallback,
                                 refine_folds=refine_folds, compare_folds=compare_folds)
     result["routing"] = audit
+    if isinstance(detector, AutoDetector):
+        result["picodet_backend"] = detector.backend
+        if detector.fallback_reason:
+            result["picodet_fallback"] = detector.fallback_reason
     result["timings_ms"]["picodet"] = detection_ms
     result["timings_ms"]["internal_total"] = pipeline.elapsed(begin)-result.get("comparison_only_ms", 0)
     return result
