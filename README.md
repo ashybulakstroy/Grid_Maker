@@ -63,6 +63,28 @@ lock-файл и нужны для FairScan.
 .venv\Scripts\python.exe scripts\download_picodet_conversions.py
 ```
 
+FastestDet можно переобучить на своих фото. Модуль создаёт псевдоразметку
+таблиц установленным PicoDet, записывает рамки и статусы фото в CSV,
+обучает FastestDet и сохраняет ONNX:
+
+```bat
+.venv\Scripts\python.exe scripts\train_fastest_grid.py data\input
+```
+
+По умолчанию модель сохраняется в `models/fastest_grid.onnx`, а CSV и кэш
+исходного FastestDet — в `reports/fastest_training/`. Фото с нулём или
+несколькими рамками PicoDet пропускаются. Нужно не менее 8 фото с одной
+рамкой. Пути и параметры можно настроить:
+
+```bat
+.venv\Scripts\python.exe scripts\train_fastest_grid.py data\input --output models\fastest_grid.onnx --work-dir reports\fastest_training --epochs 120 --batch-size 8 --threads 3
+```
+
+Для обучения установите PyTorch, OpenCV, NumPy и ONNX Runtime. При первом
+запуске скрипт загружает исходный FastestDet с GitHub. Проверяйте созданные
+рамки в `pseudolabels.csv`, поскольку это автоматическая разметка PicoDet.
+Скрипт перезаписывает указанный файл модели при успешном обучении.
+
 Требуемые файлы:
 - `models/unet.onnx` — сегментация печатных линий (UNet);
 - `models/picodet_layout_1x_table.onnx` — детектор таблицы;
