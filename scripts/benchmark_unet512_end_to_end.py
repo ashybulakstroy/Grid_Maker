@@ -6,7 +6,7 @@ code or OCR is run; no grid-quality gate or hard deadline is implemented here.
 import argparse,contextlib,io,json,math,os,sys,time
 from pathlib import Path
 import cv2,numpy as np
-ROOT=Path(__file__).resolve().parent.parent;sys.path[:0]=[str(ROOT),str(ROOT/'scripts')]
+ROOT=Path(__file__).resolve().parent.parent;sys.path[:0]=[str(ROOT),str(ROOT/'scripts'),str(ROOT/'App'/'grid')]
 from receipt_roi_validator import ReceiptValidator
 from wired_table_rec.main import WiredTableInput,WiredTableRecognition
 from wired_table_rec.utils.utils import OrtInferSession

@@ -7,7 +7,7 @@ import contextlib,io,json,os,sys,time,traceback
 from pathlib import Path
 os.environ.setdefault('OMP_NUM_THREADS','4')
 import cv2,numpy as np,onnxruntime as ort
-ROOT=Path(__file__).resolve().parent.parent;sys.path[:0]=[str(ROOT),str(ROOT/'scripts')]
+ROOT=Path(__file__).resolve().parent.parent;sys.path[:0]=[str(ROOT),str(ROOT/'scripts'),str(ROOT/'App'/'grid')]
 from wired_table_rec.main import WiredTableInput,WiredTableRecognition
 from wired_table_rec.utils.utils import OrtInferSession
 from benchmark_structure_candidates import model_tatr,tables_boxes

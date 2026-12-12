@@ -15,7 +15,7 @@ from printed_rule_grid import (
     align_printed_rows, line_mask, map_cells, polygon_grid, recover_rows, refine, trace,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def elapsed(start):
@@ -59,11 +59,67 @@ def solve(image, detector, segmenter, *, begin=None, missing_table_fallback=None
     result = _solve_products(image, detector, segmenter, begin=begin,
                              missing_table_fallback=missing_table_fallback,
                              refine_folds=refine_folds, compare_folds=compare_folds)
+    if result["state"] == "not_confident" and not compare_folds:
+        started = time.perf_counter()
+        retry = _retry_grid(image, detector, segmenter, result, refine_folds)
+        if retry is not None:
+            retry["initial_reasons"] = result["reasons"]
+            retry["initial_timings_ms"] = result["timings_ms"]
+            result = retry
+        result["timings_ms"]["retry"] = elapsed(started)
     start = time.perf_counter()
     result["total_row"] = total_row(image, result)
     result["timings_ms"]["total_row"] = elapsed(start)
     result["timings_ms"]["internal_total"] = elapsed(begin)-result.get("comparison_only_ms",0)
     return result
+
+
+def _retry_grid(image, detector, segmenter, previous, refine_folds):
+    roi = previous["roi"]
+    edges = previous["frame_edges"]
+    if edges:
+        return
+    if previous["reasons"] == ["roi_ambiguous"]:
+        # Only collapse duplicate detections nested inside one table.
+        boxes = [t["xyxy"] for t in detector.table(image)]
+        if not boxes:
+            return
+        outer = max(boxes, key=lambda b: (b[2]-b[0])*(b[3]-b[1]))
+        l,t,r,b = outer
+        for x,y,u,v in boxes:
+            overlap = max(0,min(r,u)-max(l,x))*max(0,min(b,v)-max(t,y))
+            if overlap < .95*(u-x)*(v-y):
+                return
+        roi, edges = area_for_table(image, {"xyxy":outer})
+    elif previous["reasons"] == ["missing_table_on_regular_paper"]:
+        from long_receipt_grid import paper_roi
+        x,y,u,v = paper_roi(image.shape, previous["paper"])
+        tables = detector.table(image[y:v,x:u])
+        if len(tables) != 1:
+            return
+        box = np.asarray(tables[0]["xyxy"]) + [x,y,x,y]
+        roi, edges = area_for_table(image, {"xyxy":box})
+    if not roi or edges:
+        return
+    l,t,r,b = roi
+    pad = round(min(r-l,b-t)/6)
+    expanded = [max(0,l-pad),max(0,t-pad),min(image.shape[1],r+pad),min(image.shape[0],b+pad)]
+    for region in (roi, expanded):
+        candidate = fit_grid_roi(image,segmenter,region,[],resolution=768,
+                                 tile_aspect=1.45,align_ink=True,refine_folds=refine_folds)
+        if candidate["state"] != "candidate_supported" or candidate["row_count"] < 3:
+            continue
+        points = np.asarray(candidate["cells"]).reshape(-1,2)
+        if np.any(points.min(axis=0)<=3) or np.any(points.max(axis=0)>=np.array(image.shape[1::-1])-4):
+            continue
+        if total_row(image,candidate)["state"] != "boxed_candidate":
+            continue
+        for key in ("paper","receipt_length","table_ratio"):
+            if key in previous:
+                candidate[key] = previous[key]
+        candidate["route"] = ("fairscan_picodet" if previous["route"] == "fairscan_no_grid"
+                              else previous["route"]) + "_retry"
+        return candidate
 
 
 def _solve_products(image, detector, segmenter, *, begin=None, missing_table_fallback=None,

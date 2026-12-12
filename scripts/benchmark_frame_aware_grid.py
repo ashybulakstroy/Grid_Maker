@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(ROOT), str(ROOT/'scripts')]
+sys.path[:0] = [str(ROOT), str(ROOT/'scripts'), str(ROOT/'App'/'grid')]
 from receipt_roi_validator import ReceiptValidator
 from benchmark_fast_router import nodes_from_fit
 from App.geometry.autogrid_gridrefine_v3.fitter import fit_grid

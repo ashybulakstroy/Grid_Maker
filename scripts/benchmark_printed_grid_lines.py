@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 ROOT=Path(__file__).resolve().parent.parent
-sys.path[:0]=[str(ROOT),str(ROOT/'scripts')]
+sys.path[:0]=[str(ROOT),str(ROOT/'scripts'),str(ROOT/'App'/'grid')]
 from receipt_roi_validator import ReceiptValidator
 from compare_saved_successful_grids import extract_reference,evaluate
 

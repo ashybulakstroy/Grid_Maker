@@ -4,7 +4,7 @@ Does not certify paper boundaries or authorize cropping; ambiguous results requi
 from pathlib import Path
 import argparse,json,time,math
 import cv2,numpy as np,onnxruntime as ort
-ROOT=Path(__file__).resolve().parent.parent
+ROOT=Path(__file__).resolve().parent.parent.parent
 MEAN=np.array([.485,.456,.406],np.float32);STD=np.array([.229,.224,.225],np.float32)
 def clock():return time.perf_counter_ns()/1e6
 

@@ -10,6 +10,10 @@ import time
 import cv2
 import numpy as np
 
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path[:0] = [str(_Path(__file__).resolve().parents[1] / 'App' / 'grid')]
+
 from benchmark_shared_printed_grid import cut_cell, evaluate_candidate, picture, time_string
 from compare_saved_successful_grids import read_image
 from long_receipt_grid import FairScanPaper, LongReceiptFallback

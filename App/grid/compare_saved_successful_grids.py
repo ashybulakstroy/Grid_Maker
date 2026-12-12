@@ -8,7 +8,7 @@ from pathlib import Path
 import cv2,numpy as np
 from scipy.optimize import linear_sum_assignment
 
-ROOT=Path(__file__).resolve().parent.parent
+ROOT=Path(__file__).resolve().parent.parent.parent
 REFS=ROOT/'reports/успешные_результаты_18_индекс.json'
 OUT=ROOT/'reports/сравнение_с_успешными_сетками_данные.json'
 REPORT=ROOT/'reports/сравнение_с_успешными_сетками_18.html'

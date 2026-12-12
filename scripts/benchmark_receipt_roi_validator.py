@@ -1,6 +1,8 @@
 import os,json,time,statistics,base64,collections,html
 from pathlib import Path
 import cv2,numpy as np
+import sys as _sys
+_sys.path[:0]=[str(Path(__file__).resolve().parent.parent/'App'/'grid')]
 from receipt_roi_validator import ReceiptValidator
 R=Path(__file__).resolve().parent.parent;T=Path(os.environ['TEMP'])/'receipt_validation_v1';T.mkdir(exist_ok=True)
 inv=json.loads((R/'data/dataset_inventory.json').read_text(encoding='utf8'))['images'];t=time.perf_counter();validator=ReceiptValidator();load_ms=(time.perf_counter()-t)*1000

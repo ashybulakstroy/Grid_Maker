@@ -14,7 +14,7 @@ from printed_rule_grid import line_mask
 from receipt_grid_pipeline import blank_result, elapsed, fit_grid_roi, model, solve
 from receipt_roi_validator import ReceiptValidator
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 LONG_RATIO = 3.0
 
 

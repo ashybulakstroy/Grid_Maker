@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np,cv2,torch,segmentation_models_pytorch as smp
 from flattener import runtime
 from flattener.regions.context import load_onnx_segmenter,ContextSegmenterConfig,gate_page_region
+import sys as _sys
+_sys.path[:0]=[str(Path(__file__).resolve().parent.parent/'App'/'grid')]
 from receipt_roi_validator import ReceiptValidator
 ROOT=Path(__file__).resolve().parent.parent
 

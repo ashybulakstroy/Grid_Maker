@@ -4,7 +4,7 @@ Experimental: uses copied project-18 geometry under App/, without modifying sour
 import os,sys,json,time,math,traceback
 from pathlib import Path
 import cv2,numpy as np,onnxruntime as ort
-ROOT=Path(__file__).resolve().parent.parent;sys.path.insert(0,str(ROOT));sys.path.insert(0,str(ROOT/'scripts'))
+ROOT=Path(__file__).resolve().parent.parent;sys.path.insert(0,str(ROOT));sys.path.insert(0,str(ROOT/'scripts'));sys.path.insert(0,str(ROOT/'App'/'grid'))
 from receipt_roi_validator import ReceiptValidator
 from App.geometry.autogrid_gridrefine_v3.fitter import fit_grid
 from App.geometry.grid_completeness import audit_printed_rows

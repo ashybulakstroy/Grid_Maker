@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(ROOT), str(ROOT / 'scripts')]
+sys.path[:0] = [str(ROOT), str(ROOT / 'scripts'), str(ROOT / 'App' / 'grid')]
 from receipt_roi_validator import ReceiptValidator
 from wired_table_rec.main import WiredTableInput, WiredTableRecognition
 from wired_table_rec.utils.utils import OrtInferSession

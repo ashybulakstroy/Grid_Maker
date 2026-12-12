@@ -11,6 +11,10 @@ import time
 import cv2
 import numpy as np
 
+import sys as _sys
+from pathlib import Path as _Path
+_sys.path[:0] = [str(_Path(__file__).resolve().parents[1] / 'App' / 'grid')]
+
 from compare_saved_successful_grids import REFS, evaluate, extract_reference, iou, read_image
 from long_receipt_grid import FairScanPaper, LONG_RATIO, LongReceiptFallback
 from printed_rule_grid import line_mask
