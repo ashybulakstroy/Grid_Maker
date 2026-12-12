@@ -18,6 +18,8 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__" and "--single-runtime" in sys.argv[1:]:
+    sys.path.insert(0, str(ROOT / ".venv/grid-directml"))
 sys.path.insert(0, str(ROOT / "App" / "grid"))
 
 from long_receipt_grid import FairScanPaper, LongReceiptFallback, add_grid_options, grid_runner  # noqa: E402
@@ -102,13 +104,16 @@ def build_html(rows, meta):
                 f"<tr><td>ratio / fill / usable</td><td>{paper.get('ratio'):.3f} / "
                 f"{paper.get('fill'):.3f} / {paper.get('usable')}</td></tr>"
             )
+        fastest = r.get("routing", {}).get("decision") == "fastest_grid"
+        variant = "FastestDet + " + r["routing"]["fastest_decision"] if fastest else r.get("route","")
+        locator = "FastestDet" if fastest else ("FairScan" if r.get("paper") else "PicoDet")
         cards.append(
             f"<article><h2>{esc(row['case'])}</h2>"
             f"<p>{stat}</p><p>reasons: {esc(reasons)}</p>"
             f"<img loading='lazy' alt='{esc(row['case'])}' src='data:image/jpeg;base64,{row['image']}'>"
-            f"<p>Вариант {esc(r.get('route',''))}. Розовый — ячейки Grid Maker. "
+            f"<p>Вариант {esc(variant)}. Розовый — ячейки Grid Maker. "
             f"Оранжевый — печатные линии ({'геометрия' if r.get('route')=='geometry' else 'U-Net'}). "
-            "Голубой — область PicoDet или FairScan. Зелёный — контур бумаги FairScan. "
+            f"Голубой — область {locator}. Зелёный — контур бумаги FairScan. "
             "Линии могут перекрываться.</p>"
             f"<table><tr><th>Поле</th><th>Значение</th></tr>"
             f"<tr><td>SHA-256</td><td><code>{esc(row['sha256'])}</code></td></tr>"
@@ -165,7 +170,7 @@ def main():
 
     cv2.setNumThreads(4)
     load_start = time.perf_counter()
-    with grid_runner(fast_grid=args.fast_grid, cpu=args.cpu) as (solver, detector):
+    with grid_runner(fast_grid=args.fast_grid, cpu=args.cpu, fastest=args.fastest) as (solver, detector):
         run_batch(args, cases, load_start, solver, detector)
 
 
@@ -173,6 +178,7 @@ def run_batch(args, cases, load_start, solver, detector):
     base = args.base
     paper_model = FairScanPaper()
     segmenter = model()
+    segmenter.early_exit = args.early_exit and args.fast_grid
     blank = np.full((256, 192, 3), 255, np.uint8)
     paper_model.locate(blank)
     detector.table(blank)
@@ -206,7 +212,7 @@ def run_batch(args, cases, load_start, solver, detector):
     meta = {
         "base": str(base), "unique": len(cases), "load_ms": load_ms,
         "total_ms": elapsed(total_start),
-        "command": f"{sys.executable} {Path(__file__).name} {base}" + (" --cpu" if args.cpu else "") + (" --no-fast-grid" if not args.fast_grid else ""),
+        "command": f"{sys.executable} {Path(__file__).name} {base}" + (" --cpu" if args.cpu else "") + (" --no-fast-grid" if not args.fast_grid else "") + (" --single-runtime" if args.single_runtime else ""),
     }
     args.data.parent.mkdir(parents=True, exist_ok=True)
     args.data.write_text(json.dumps({"meta": meta, "rows": rows}, ensure_ascii=False, indent=2),

@@ -3,12 +3,17 @@ import argparse
 import json
 import math
 import os
+import sys
 from pathlib import Path
 import time
 from contextlib import contextmanager
 
 import cv2
 import numpy as np
+
+if __name__ == "__main__" and "--single-runtime" in sys.argv[1:]:
+    # Choose the wheel before any model imports onnxruntime.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'.venv/grid-directml'))
 
 from compare_saved_successful_grids import read_image
 from printed_rule_grid import line_mask
@@ -143,16 +148,22 @@ class LongReceiptFallback:
 
 
 def add_grid_options(parser):
+    parser.add_argument("--fastest", action=argparse.BooleanOptionalAction, default=True,
+                        help="Try FastestDet before PicoDet when fast-grid is enabled")
+    parser.add_argument("--early-exit", action="store_true",
+                        help="Experimental: skip retries on weak vertical support. May miss recoverable grids.")
     parser.add_argument("--fast-grid", action=argparse.BooleanOptionalAction, default=True,
                         help="Screen for printed geometry first (default). --no-fast-grid uses original CPU solver.")
     parser.add_argument("--cpu", action="store_true", help="Disable DirectML for PicoDet")
+    parser.add_argument("--single-runtime", action="store_true",
+                        help="Load the DirectML wheel for both CPU and GPU in this process")
 
 
 @contextmanager
-def grid_runner(*, fast_grid=True, cpu=False):
+def grid_runner(*, fast_grid=True, cpu=False, fastest=True, weights=None):
     """Keep models and the optional DirectML worker alive across receipt images."""
     from fast_receipt_grid import AutoDetector, solve_routed
-    detector = AutoDetector(cpu=cpu) if fast_grid else ReceiptValidator(allow_spinning=False)
+    detector = AutoDetector(cpu=cpu, fastest=fastest, weights=weights) if fast_grid else ReceiptValidator(allow_spinning=False)
     try:
         yield (solve_routed if fast_grid else solve), detector
     finally:
@@ -167,13 +178,14 @@ def main():
     add_grid_options(parser)
     args = parser.parse_args()
     cv2.setNumThreads(4)
-    with grid_runner(fast_grid=args.fast_grid, cpu=args.cpu) as (solver, detector):
+    with grid_runner(fast_grid=args.fast_grid, cpu=args.cpu, fastest=args.fastest) as (solver, detector):
         run_photo(parser, args, solver, detector)
 
 
 def run_photo(parser, args, solver, detector):
     paper_model = FairScanPaper()
     segmenter = model()
+    segmenter.early_exit = args.early_exit and args.fast_grid
     blank = np.full((256,192,3),255,np.uint8)
     paper_model.locate(blank)
     detector.table(blank)

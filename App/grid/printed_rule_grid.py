@@ -46,6 +46,25 @@ def line_mask(model, image, size, tiles=False, tile_aspect=1.75):
     return result, n_tiles
 
 
+def _block_centers(cols, rows, width):
+    """Exact per-strip medians with the same boundaries as numpy.array_split."""
+    n = max(5, round(width / 17))
+    step, extra = divmod(width, n)
+    boundaries = np.arange(1, n) * step + np.minimum(np.arange(1, n), extra)
+    group = np.searchsorted(boundaries, cols, side="right")
+    counts = np.bincount(group, minlength=n)
+    stops = counts.cumsum()
+    valid = counts > 0
+    lo = (stops - (counts // 2) - 1)[valid]
+    hi = (stops - ((counts + 1) // 2))[valid]
+
+    def medians(values):
+        ordered = values[np.lexsort((values, group))]
+        return (ordered[lo] + ordered[hi]) * .5
+
+    return medians(cols), medians(rows)
+
+
 def mask_rules(mask, axis):
     direction = np.ascontiguousarray(mask if axis == 0 else mask.T, dtype=np.uint8)
     height, width = direction.shape
@@ -61,15 +80,11 @@ def mask_rules(mask, axis):
         cv2.drawContours(ink, [contour - [x, y]], -1, 1, cv2.FILLED)
         ink &= direction[y:y+h, x:x+w]
         rows, cols = ink.nonzero()
-        blocks = np.array_split(np.arange(w), max(5, round(w / 17)))
-        samples = []
-        for block in blocks:
-            inside = (cols >= block[0]) & (cols <= block[-1])
-            if inside.any():
-                samples.append([x + np.median(cols[inside]), y + np.median(rows[inside])])
-        if len(samples) < 5:
+        sx, sy = _block_centers(cols, rows, w)
+        if len(sx) < 5:
             continue
-        sx, sy = np.asarray(samples).T
+        sx += x
+        sy += y
         polynomial = np.polynomial.Polynomial.fit(sx, sy, 2)
         residual = np.abs(sy - polynomial(sx))
         keep = residual <= max(2.0, 3 * np.median(residual))
@@ -174,18 +189,17 @@ def select_rules(horizontal, vertical, shape, frame_edges):
 
 
 def trace(image, mask, frame_edges=()):
-    start_rules = (mask_rules(mask == 1, 0), mask_rules(mask == 2, 1))
     for rotation in (0, 1, 3, 2):
-        if rotation == 0:
-            horizontal, vertical = start_rules
-            shape = mask.shape
-        else:
-            _, horizontal_mask, vertical_mask = oriented(image[:1, :1], mask, rotation)
-            horizontal = mask_rules(horizontal_mask, 0)
-            vertical = mask_rules(vertical_mask, 1)
-            shape = horizontal_mask.shape
+        _, horizontal_mask, vertical_mask = oriented(image[:1, :1], mask, rotation)
+        shape = horizontal_mask.shape
         sides = ("left", "bottom", "right", "top")
         oriented_edges = {sides[(sides.index(side)+rotation)%4] for side in frame_edges}
+        vertical = mask_rules(vertical_mask, 1)
+        longest = max((r.stop-r.start for r in vertical), default=0)
+        count = sum(r.stop-r.start >= longest*.71 for r in vertical)
+        if count not in (5, 7) and not (count == 4 and len(oriented_edges & {"left","right"}) == 1):
+            continue
+        horizontal = mask_rules(horizontal_mask, 0)
         candidate = select_rules(horizontal, vertical, shape, oriented_edges)
         if candidate is not None:
             return rotation, shape, candidate

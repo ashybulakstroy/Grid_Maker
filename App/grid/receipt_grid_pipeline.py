@@ -31,12 +31,17 @@ def area_for_table(image, table):
             min(w,math.ceil(x1+pad)),min(h,math.ceil(y1+pad))], edges
 
 
-def model():
+UNET_CPU_THREADS = 4  # Shared by normal inference and 768 px retries.
+
+
+def model(*, threads=UNET_CPU_THREADS, dynamic_block=None):
     path = str(ROOT/"models/unet.onnx")
     segmenter = TSRUnet({"model_path":path,"use_cuda":False,
-                         "intra_op_num_threads":4,"inter_op_num_threads":1})
+                         "intra_op_num_threads":threads,"inter_op_num_threads":1})
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 4
+    options.intra_op_num_threads = threads
+    if dynamic_block is not None:
+        options.add_session_config_entry("session.dynamic_block_base", str(dynamic_block))
     options.inter_op_num_threads = 1
     options.log_severity_level = 3
     # The detector, FairScan and the segmenter run sequentially. Idle ONNX
@@ -75,6 +80,15 @@ def solve(image, detector, segmenter, *, begin=None, missing_table_fallback=None
 
 
 def _retry_grid(image, detector, segmenter, previous, refine_folds):
+    # Optional experimental policy. Standard callers retain both retry attempts.
+    policy = getattr(segmenter, "retry_policy", None)
+    if policy is not None and not refine_folds:
+        if policy.skip(previous):
+            previous["retry_skipped"] = "weak_vertical_support"
+            return
+        segmenter = policy.segmenter
+    if previous.get("retry_skipped"):
+        return
     roi = previous["roi"]
     edges = previous["frame_edges"]
     if edges:
@@ -191,6 +205,16 @@ def fit_grid_roi(image, segmenter, roi, edges, *, result=None, resolution=None, 
     result["model_resolution"] = resolution
     if fitted is None:
         result["reasons"].append("grid_profile_missing")
+        if (getattr(segmenter, "early_exit", False) and result.get("route") == "picodet"
+                and not edges and tiles == 1 and not (refine_folds or compare_folds)
+                and max(mask.shape) <= 2 * min(mask.shape)):
+            from printed_rule_grid import mask_rules
+            cols = mask_rules(mask == 2, 1)
+            rows = mask_rules(mask == 1, 0)
+            tall = sum(r.stop-r.start >= .70*mask.shape[0] for r in cols)
+            wide = sum(r.stop-r.start >= .70*mask.shape[1] for r in rows)
+            if tall < 5 and 3 <= wide <= 12 and len(rows) >= len(cols):
+                result["retry_skipped"] = "weak_vertical_support"
         return result
     rotation, shape, (rows,rails,_,endpoint_error) = fitted
     start = time.perf_counter()

@@ -29,7 +29,15 @@ class FastDetector(ReceiptValidator):
 
 class AutoDetector(FastDetector):
     """Reuse one GPU worker per batch. A failed worker stays disabled for the batch."""
-    def __init__(self, cpu=False):
+    def __init__(self, cpu=False, *, fastest=True, weights=None):
+        self.fastest = None
+        self.fastest_error = None
+        if fastest:
+            from fastest_grid import FastestGrid
+            try:
+                self.fastest = FastestGrid(weights)
+            except Exception as exc:
+                self.fastest_error = str(exc)
         self.fallback_reason = None
         self.backend = 'cpu'
         if not cpu:
@@ -85,13 +93,18 @@ def _spans(mask):
     return [w - 1 for _, _, w, h in map(cv2.boundingRect, contours) if w >= 2*h]
 
 
-def _screen(crop):
+def _screen(crop, rail_bounds=None):
     h, w = crop.shape[:2]
     gray = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY),
                       (600, round(600*h/w)), interpolation=cv2.INTER_LINEAR)
     ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
                                 cv2.THRESH_BINARY_INV, 15, 5)
     ink[:, :12] = ink[:, -12:] = 0
+    if rail_bounds is not None:
+        # Exclude side clutter after thresholding to avoid synthetic edges.
+        left, right = rail_bounds
+        ink[:, :max(0, round(left*600/w))] = 0
+        ink[:, min(600, round(right*600/w)):] = 0
     vertical = _strokes(ink.T.copy())
     lengths = _spans(vertical)
     longest = max(lengths, default=0)
@@ -113,7 +126,7 @@ def _screen(crop):
     return (horizontal, vertical), "eligible"
 
 
-def _candidate(image, tables, audit):
+def _candidate(image, tables, audit, *, rail_bounds=None):
     if len(tables) != 1:
         audit["decision"] = "table_count"
         return
@@ -123,7 +136,7 @@ def _candidate(image, tables, audit):
         audit["decision"] = "shape_or_edge"
         return
     crop = image[y:v, x:u]
-    masks, audit["decision"] = _screen(crop)
+    masks, audit["decision"] = _screen(crop, rail_bounds)
     if masks is None:
         return
     audit["screen_ms"] = pipeline.elapsed(audit["start"])
@@ -164,12 +177,27 @@ def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallba
                  refine_folds=False, compare_folds=False):
     begin = time.perf_counter() if begin is None else begin
     start = time.perf_counter()
-    detected = _Detected(detector, image)
-    detection_ms = pipeline.elapsed(start)
-    audit = {"start": time.perf_counter(), "decision": "fold_mode"}
+    audit = {"start": start, "decision": "fold_mode"}
     result = None
-    if not (refine_folds or compare_folds):
-        result = _candidate(image, detected.tables, audit)
+    detection_ms = 0.0
+    if not (refine_folds or compare_folds) and getattr(detector, "fastest", None) is not None:
+        try:
+            result, audit["fastest_decision"] = detector.fastest.solve(image)
+        except Exception as exc:
+            detector.fastest_error = str(exc)
+            detector.fastest = None
+        audit["fastest_ms"] = pipeline.elapsed(start)
+        if result is not None:
+            audit["decision"] = "fastest_grid"
+            result["timings_ms"]["fastest_grid"] = audit["fastest_ms"]
+    if result is None:
+        detect_start = time.perf_counter()
+        detected = _Detected(detector, image)
+        detection_ms = pipeline.elapsed(detect_start)
+        if not (refine_folds or compare_folds):
+            result = _candidate(image, detected.tables, audit)
+    if getattr(detector, "fastest_error", None):
+        audit["fastest_error"] = detector.fastest_error
     audit["attempt_ms"] = pipeline.elapsed(audit.pop("start"))
     audit.setdefault("screen_ms", audit["attempt_ms"])
     if result is None:
@@ -178,7 +206,10 @@ def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallba
                                 refine_folds=refine_folds, compare_folds=compare_folds)
     result["routing"] = audit
     if isinstance(detector, AutoDetector):
+        import onnxruntime as ort
+        result["onnxruntime_version"] = ort.__version__
         result["picodet_backend"] = detector.backend
+        result["picodet_worker"] = detector.backend != 'cpu' and detector.session.process is not None
         if detector.fallback_reason:
             result["picodet_fallback"] = detector.fallback_reason
     result["timings_ms"]["picodet"] = detection_ms
