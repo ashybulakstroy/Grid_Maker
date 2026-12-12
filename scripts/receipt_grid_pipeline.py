@@ -1,0 +1,225 @@
+"""Shared grid fitting and PicoDet route for receipt photographs."""
+from collections import Counter
+import math
+from pathlib import Path
+import time
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+from wired_table_rec.table_structure_unet import TSRUnet
+
+from printed_fold_repair import repair_fold
+from printed_total import total_row
+from printed_rule_grid import (
+    align_printed_rows, line_mask, map_cells, polygon_grid, recover_rows, refine, trace,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def elapsed(start):
+    return (time.perf_counter()-start)*1000
+
+
+def area_for_table(image, table):
+    w, h = image.shape[1], image.shape[0]
+    x0, y0, x1, y1 = table["xyxy"]
+    pad = max(26, round(.04*(x1-x0)))
+    edges = [name for name,gap in zip(("left","top","right","bottom"),(x0,y0,w-x1,h-y1)) if gap <= 4]
+    return [max(0,math.floor(x0-pad)),max(0,math.floor(y0-pad)),
+            min(w,math.ceil(x1+pad)),min(h,math.ceil(y1+pad))], edges
+
+
+def model():
+    path = str(ROOT/"models/unet.onnx")
+    segmenter = TSRUnet({"model_path":path,"use_cuda":False,
+                         "intra_op_num_threads":4,"inter_op_num_threads":1})
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 4
+    options.inter_op_num_threads = 1
+    options.log_severity_level = 3
+    # The detector, FairScan and the segmenter run sequentially. Idle ONNX
+    # worker threads should release the CPU for the next stage.
+    options.add_session_config_entry("session.intra_op.allow_spinning","0")
+    options.add_session_config_entry("session.inter_op.allow_spinning","0")
+    segmenter.session.session = ort.InferenceSession(path,sess_options=options,
+                                                     providers=["CPUExecutionProvider"])
+    return segmenter
+
+
+def blank_result():
+    return {"state":"not_confident", "reasons":[], "timings_ms":{},
+            "cells":[], "rules":[], "roi":None, "frame_edges":[]}
+
+
+def solve(image, detector, segmenter, *, begin=None, missing_table_fallback=None,
+          refine_folds=False, compare_folds=False):
+    begin = time.perf_counter() if begin is None else begin
+    result = _solve_products(image, detector, segmenter, begin=begin,
+                             missing_table_fallback=missing_table_fallback,
+                             refine_folds=refine_folds, compare_folds=compare_folds)
+    start = time.perf_counter()
+    result["total_row"] = total_row(image, result)
+    result["timings_ms"]["total_row"] = elapsed(start)
+    result["timings_ms"]["internal_total"] = elapsed(begin)-result.get("comparison_only_ms",0)
+    return result
+
+
+def _solve_products(image, detector, segmenter, *, begin=None, missing_table_fallback=None,
+                    refine_folds=False, compare_folds=False):
+    begin = time.perf_counter() if begin is None else begin
+    result = blank_result()
+    timings = result["timings_ms"]
+    start = time.perf_counter()
+    tables = detector.table(image)
+    detection_ms = elapsed(start)
+    if not tables and missing_table_fallback is not None:
+        if refine_folds or compare_folds:
+            result = missing_table_fallback(image,segmenter,refine_folds=refine_folds,
+                                            compare_folds=compare_folds)
+        else:
+            result = missing_table_fallback(image,segmenter)
+        total = elapsed(begin)-result.get("comparison_only_ms",0)
+        result["timings_ms"].update(picodet=detection_ms,internal_total=total)
+        return result
+    timings["picodet"] = detection_ms
+    result["route"] = "picodet"
+    result["receipt_length"] = "unknown"
+    if len(tables) != 1:
+        result["reasons"].append("roi_missing" if not tables else "roi_ambiguous")
+        timings["internal_total"] = elapsed(begin)
+        return result
+    roi, edges = area_for_table(image, tables[0])
+    x0,y0,x1,y1 = tables[0]["xyxy"]
+    short,long = sorted((x1-x0,y1-y0))
+    result["table_ratio"] = long/max(1,short)
+    if result["table_ratio"] >= 2.65:
+        result["receipt_length"] = "long_table"
+    fit_grid_roi(image,segmenter,roi,edges,result=result,refine_folds=refine_folds,
+                 compare_folds=compare_folds)
+    timings["internal_total"] = elapsed(begin)-result.get("comparison_only_ms",0)
+    return result
+
+
+def fit_grid_roi(image, segmenter, roi, edges, *, result=None, resolution=None, tile_aspect=1.75,
+                 align_ink=False, refine_folds=False, compare_folds=False):
+    if result is None:
+        result = blank_result()
+    timings = result["timings_ms"]
+    result.update(roi=roi,frame_edges=edges)
+    x0,y0,x1,y1 = roi
+    crop = image[y0:y1, x0:x1]
+    h,w = crop.shape[:2]
+    if w > 2.65*h:
+        turned = cv2.rotate(crop,cv2.ROTATE_90_COUNTERCLOCKWISE)
+        rotated_sides = {"left":"bottom","right":"top","top":"left","bottom":"right"}
+        fit_grid_roi(turned,segmenter,[0,0,h,w],[rotated_sides[side] for side in edges],
+                     result=result,resolution=resolution,tile_aspect=tile_aspect,align_ink=align_ink,
+                     refine_folds=refine_folds,compare_folds=compare_folds)
+        _undo_roi_rotation(result,x0,y0,w,roi,edges)
+        if "fold_baseline" in result:
+            _undo_roi_rotation(result["fold_baseline"],x0,y0,w,roi,edges)
+        return result
+    long = h > 2.65*w
+    near_square = min(h,w)/max(h,w) > .87
+    if resolution is None:
+        resolution = 448 if long or near_square else 512
+    start = time.perf_counter()
+    mask, tiles = line_mask(segmenter,crop,resolution,tiles=True,tile_aspect=tile_aspect)
+    timings["unet"] = elapsed(start)
+    start = time.perf_counter()
+    fitted = trace(crop,mask,edges)
+    timings["trace"] = elapsed(start)
+    result["tile_count"] = tiles
+    result["model_resolution"] = resolution
+    if fitted is None:
+        result["reasons"].append("grid_profile_missing")
+        return result
+    rotation, shape, (rows,rails,_,endpoint_error) = fitted
+    start = time.perf_counter()
+    rows,rails = refine(crop,rotation,shape,rows,rails)
+    rows = recover_rows(crop,rotation,shape,rows,rails)
+    if align_ink:
+        rows = align_printed_rows(crop,rotation,shape,rows,rails)
+    timings["pixel_refinement"] = elapsed(start)
+    original_rows = rows
+    if refine_folds or compare_folds:
+        start = time.perf_counter()
+        orientation = ("left","bottom","right","top")
+        at_top = any(orientation[(orientation.index(side)+rotation)%4]=="top" for side in edges)
+        rows, audit = repair_fold(crop,rotation,shape,rows,rails,allow_header=not at_top)
+        timings["fold_refinement"] = elapsed(start)
+        if audit:
+            result["fold_repair"] = audit
+    _finalize_grid(result,rows,rails,shape,roi,rotation,endpoint_error,edges)
+    if rows is not original_rows and not result["cells"]:
+        # The candidate must preserve the original table topology.
+        recovered = blank_result()
+        _finalize_grid(recovered,original_rows,rails,shape,roi,rotation,endpoint_error,edges)
+        previous_ms = timings["polygon_and_checks"]
+        timings["polygon_and_checks"] = previous_ms+recovered["timings_ms"].pop("polygon_and_checks")
+        recovered.pop("timings_ms")
+        result.update(recovered,roi=roi,frame_edges=edges)
+        result["fold_repair"].update(reverted=True,snapped={},header_recovered=False)
+        return result
+    audit = result.get("fold_repair",{})
+    if compare_folds and (audit.get("snapped") or audit.get("header_recovered")):
+        start = time.perf_counter()
+        original = blank_result()
+        _finalize_grid(original,original_rows,rails,shape,roi,rotation,endpoint_error,edges)
+        result["fold_baseline"] = original
+        result["comparison_only_ms"] = elapsed(start)
+    return result
+
+
+def _undo_roi_rotation(result, x0, y0, width, roi, edges):
+    result["cells"] = [[[x0+width-1-y,y0+x] for x,y in polygon] for polygon in result["cells"]]
+    for rule in result["rules"]:
+        rule["polyline"] = [[x0+width-1-y,y0+x] for x,y in rule["polyline"]]
+    if "rotation_ccw" in result:
+        result["rotation_ccw"] = (90+result["rotation_ccw"]) % 360
+    result.update(roi=roi,frame_edges=edges)
+
+
+def _finalize_grid(result, rows, rails, shape, roi, rotation, endpoint_error, edges):
+    timings = result["timings_ms"]
+    start = time.perf_counter()
+    cells = polygon_grid(rows,rails)
+    result["cells"] = map_cells(cells,roi,rotation,shape)
+    sources = Counter(r.source for r in [*rows,*rails])
+    # Keep the original photo coordinates, including provenance of the cap.
+    for rule in [*rows,*rails]:
+        coords = (np.column_stack((rule.knots,rule.curve)) if rule.axis == 0
+                  else np.column_stack((rule.curve,rule.knots)))
+        if rule.source == "image_edge":
+            # Restrict the cap drawing to the reconstructed table.
+            stops = [row.at(rule.curve[0]) for row in (rows[0],rows[-1])]
+            coords = np.column_stack(([rule.curve[0]]*2, stops))
+        result["rules"].append({"axis":"row" if rule.axis==0 else "column",
+                                "source":rule.source,"contrast_support":rule.support,
+                                "polyline":map_cells([coords],roi,rotation,shape)[0]})
+    result.update(rotation_ccw=rotation*90, row_count=len(rows)-1, columns=len(rails)-1,
+                  endpoint_error_before_recovery=endpoint_error, sources=dict(sources))
+    reasons = result["reasons"]
+    min_rows = min(row.support for row in rows)
+    min_rails = min((rail.support for rail in rails if rail.source!="image_edge"),default=0)
+    result.update(min_row_support=min_rows,min_column_support=min_rails)
+    final_error = max(
+        np.median([abs(rows[0].at(r.at(r.start))-r.start) for r in rails[:2]]),
+        np.median([abs(rows[-1].at(r.at(r.stop))-r.stop) for r in rails[:2]]),
+    )
+    result["endpoint_error"] = float(final_error)
+    if not cells:
+        reasons.append("grid_intersections_invalid")
+    if min_rows < .31 or min_rails < .35:
+        reasons.append("weak_printed_support")
+    if final_error > max(13, shape[0]*.042):
+        reasons.append("table_end_uncertain")
+    if edges:
+        reasons.append("at_image_edge")
+    if not reasons:
+        result["state"]="candidate_supported"
+    elif reasons == ["at_image_edge"]:
+        result["state"]="visible_part_only"
+    timings["polygon_and_checks"] = elapsed(start)

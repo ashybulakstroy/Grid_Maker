@@ -1,0 +1,430 @@
+"""Fit shared receipt grid boundaries to the horizontal/vertical UNet mask.
+
+This adapter consumes geometry only. It targets the four- and six-column layouts.
+"""
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+
+@dataclass
+class Rule:
+    axis: int
+    knots: np.ndarray
+    curve: np.ndarray
+    start: int
+    stop: int
+    support: float = 0.0
+    source: str = "unet_mask"
+
+    def at(self, position):
+        return np.interp(position, self.knots, self.curve)
+
+
+def line_mask(model, image, size, tiles=False, tile_aspect=1.75):
+    model.inp_width = model.inp_height = size
+    height, width = image.shape[:2]
+    if not tiles or height <= 2.65*width:
+        return model.infer(model.preprocess(image)), 1
+    # Tile the long axis with overlap and keep the better-centered predictions.
+    tile_height = min(height, round(tile_aspect*width))
+    n_tiles = min(4, 1+int(np.ceil((height-tile_height)/(tile_height*.70))))
+    # Keep the overlap even when the maximum tile count is reached.
+    tile_height = min(height, max(tile_height, int(np.ceil(height/(1+.70*(n_tiles-1))))))
+    starts = np.rint(np.linspace(0, height-tile_height, n_tiles)).astype(int)
+    cuts = np.r_[0, (starts[:-1]+starts[1:]+tile_height)//2, height]
+    out_width = min(width, round(size*width/tile_height))
+    y_scale = out_width/width
+    result = np.empty((round(height*y_scale), out_width), np.uint8)
+    for i, start in enumerate(starts):
+        mask = model.infer(model.preprocess(image[start:start+tile_height]))
+        lo, hi = round(cuts[i]*y_scale), round(cuts[i+1]*y_scale)
+        y = (np.arange(lo,hi)+.5) / y_scale - start
+        y = np.clip((y*mask.shape[0]/tile_height).astype(int), 0, mask.shape[0]-1)
+        result[lo:hi] = cv2.resize(mask[y], (out_width,hi-lo), interpolation=cv2.INTER_NEAREST)
+    return result, n_tiles
+
+
+def mask_rules(mask, axis):
+    direction = np.ascontiguousarray(mask if axis == 0 else mask.T, dtype=np.uint8)
+    height, width = direction.shape
+    max_gap = max(5, round(width * .040)) | 1
+    closed = cv2.morphologyEx(direction, cv2.MORPH_CLOSE, np.ones((1, max_gap), np.uint8))
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    rules = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if w < width * (.18 if axis == 0 else .27) or w < 2 * h:
+            continue
+        ink = np.zeros((h, w), np.uint8)
+        cv2.drawContours(ink, [contour - [x, y]], -1, 1, cv2.FILLED)
+        ink &= direction[y:y+h, x:x+w]
+        rows, cols = ink.nonzero()
+        blocks = np.array_split(np.arange(w), max(5, round(w / 17)))
+        samples = []
+        for block in blocks:
+            inside = (cols >= block[0]) & (cols <= block[-1])
+            if inside.any():
+                samples.append([x + np.median(cols[inside]), y + np.median(rows[inside])])
+        if len(samples) < 5:
+            continue
+        sx, sy = np.asarray(samples).T
+        polynomial = np.polynomial.Polynomial.fit(sx, sy, 2)
+        residual = np.abs(sy - polynomial(sx))
+        keep = residual <= max(2.0, 3 * np.median(residual))
+        if keep.sum() >= 5:
+            polynomial = np.polynomial.Polynomial.fit(sx[keep], sy[keep], 2)
+        # Extend at the tangent to the observed trace, not the quadratic.
+        knots = np.unique(np.r_[0, np.linspace(x, x+w-1, 21), width-1])
+        observed = np.clip(knots, x, x+w-1)
+        curve = polynomial(observed) + polynomial.deriv()(observed) * (knots-observed)
+        rules.append(Rule(axis, knots, curve, x, x+w-1))
+    return rules
+
+
+def oriented(image, mask, rotation):
+    mask = np.rot90(mask, rotation)
+    if rotation % 2:
+        horizontal, vertical = mask == 2, mask == 1
+    else:
+        horizontal, vertical = mask == 1, mask == 2
+    return np.ascontiguousarray(np.rot90(image, rotation)), horizontal, vertical
+
+
+def join_row_fragments(rules, span):
+    """Propose bridges only between nonoverlapping pieces with agreeing ends."""
+    joined = []
+    for left in rules:
+        for right in rules:
+            gap = right.start-left.stop
+            if not -3 <= gap <= span*.40:
+                continue
+            middle = (right.start+left.stop)/2
+            if abs(left.at(middle)-right.at(middle)) > max(4, span*.021):
+                continue
+            if (right.stop-left.start < span*.76
+                    or left.stop-left.start+right.stop-right.start < span*.51):
+                continue
+            l_end, r_start = left.stop, max(left.stop+1, right.start)
+            knots = np.r_[left.knots[left.knots < l_end], l_end,
+                          r_start, right.knots[right.knots > r_start]]
+            curve = np.r_[left.at(knots[knots <= l_end]), right.at(knots[knots >= r_start])]
+            joined.append(Rule(0, knots, curve, left.start, right.stop,
+                               source="unet_mask_bridged"))
+    return joined
+
+
+def select_rules(horizontal, vertical, shape, frame_edges):
+    height, width = shape
+    longest = max((r.stop-r.start for r in vertical), default=0)
+    rails = sorted((r for r in vertical if r.stop-r.start >= longest*.71),
+                   key=lambda rule: rule.at(height/2))
+    if len(rails) == 4 and len(frame_edges.intersection({"left","right"})) == 1:
+        side = next(iter(frame_edges.intersection({"left","right"})))
+        x = 0 if side == "left" else width-1
+        if sum(r.start <= 4 if side == "left" else r.stop >= width-5 for r in horizontal) >= 3:
+            cap = Rule(1, np.array([0, height-1]), np.array([x,x]),
+                       int(np.median([r.start for r in rails])),
+                       int(np.median([r.stop for r in rails])), source="image_edge")
+            rails = [cap, *rails] if side == "left" else [*rails, cap]
+    if len(rails) not in (5,7):
+        return None
+    rail_positions = np.array([rail.at(height/2) for rail in rails])
+    span = rail_positions[-1] - rail_positions[0]
+    if span < width * .45:
+        return None
+    # Number, description, quantity, price. This ordering also resolves 90/180°.
+    widths = np.diff(rail_positions) / span
+    profile = (
+        ((.035,.20),(.38,.74),(.065,.27),(.10,.34)) if len(rails)==5 else
+        ((.035,.13),(.26,.48),(.08,.23),(.08,.23),(.07,.21),(.08,.23))
+    )
+    if not all(low < span_fraction < high for span_fraction,(low,high) in zip(widths,profile)):
+        return None
+    low = float(np.median([r.start for r in rails]))
+    high = float(np.median([r.stop for r in rails]))
+    center = (rail_positions[0]+rail_positions[-1])/2
+    lines = []
+    options = [*horizontal, *join_row_fragments(horizontal, span)]
+    left_end = np.median([r.stop for r in rails[:2]])
+    for rule in sorted(options, key=lambda rule: rule.at(center)):
+        at = rule.at(center)
+        left, right = rails[0].at(at), rails[-1].at(at)
+        overlap = min(rule.stop, right) - max(rule.start, left)
+        if not (low-7 <= at <= high+7 and overlap >= .76*(right-left)):
+            continue
+        left_y = np.median([rule.at(r.at(at)) for r in rails[:2]])
+        if left_y > left_end+max(5, height*.016):
+            continue
+        if lines and at - lines[-1].at(center) < 5:
+            if rule.stop-rule.start > lines[-1].stop-lines[-1].start:
+                lines[-1] = rule
+            continue
+        lines.append(rule)
+    if len(lines) < 3:
+        return None
+    # Check where the first and last rows meet the number/description rails,
+    # which end before the separately printed grand total.
+    endpoint_error = max(
+        np.median([abs(lines[0].at(r.at(r.start))-r.start) for r in rails[:2]]),
+        np.median([abs(lines[-1].at(r.at(r.stop))-r.stop) for r in rails[:2]]),
+    )
+    return lines, rails, center, float(endpoint_error)
+
+
+def trace(image, mask, frame_edges=()):
+    start_rules = (mask_rules(mask == 1, 0), mask_rules(mask == 2, 1))
+    for rotation in (0, 1, 3, 2):
+        if rotation == 0:
+            horizontal, vertical = start_rules
+            shape = mask.shape
+        else:
+            _, horizontal_mask, vertical_mask = oriented(image[:1, :1], mask, rotation)
+            horizontal = mask_rules(horizontal_mask, 0)
+            vertical = mask_rules(vertical_mask, 1)
+            shape = horizontal_mask.shape
+        sides = ("left", "bottom", "right", "top")
+        oriented_edges = {sides[(sides.index(side)+rotation)%4] for side in frame_edges}
+        candidate = select_rules(horizontal, vertical, shape, oriented_edges)
+        if candidate is not None:
+            return rotation, shape, candidate
+    return None
+
+
+def ridge_scores(gray, x, y, axis, offsets, scale):
+    cross = np.asarray(offsets, dtype=np.float32)[:, None]
+    xx = np.broadcast_to(x, (len(offsets), len(x))) + (cross if axis == 1 else 0)
+    yy = np.broadcast_to(y, (len(offsets), len(y))) + (cross if axis == 0 else 0)
+    return cv2.remap(gray, (xx*scale[0]).astype(np.float32), (yy*scale[1]).astype(np.float32),
+                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+
+
+def refine_rule(gray, rule, scale, start, stop, crossings):
+    # Seek a narrow dark ridge along the model trace. Score in long strips so
+    # isolated dark letters cannot attract the entire boundary.
+    if rule.source == "image_edge":
+        return rule
+    positions = np.linspace(start, stop, max(24, min(192, round((stop-start)*.65))))
+    values = rule.at(positions)
+    x, y = (positions, values) if rule.axis == 0 else (values, positions)
+    offsets = np.arange(-8, 8.1, .5)
+    samples = ridge_scores(gray, x, y, rule.axis, offsets, scale).astype(np.float32)
+    contrast = np.minimum(samples[:-12], samples[12:]) - samples[6:-6]
+    offsets = offsets[6:-6]
+    valid = np.all(np.abs(positions[:, None]-np.asarray(crossings)) > 4, axis=1)
+    if valid.sum() < 12:
+        return rule
+    contrast = np.clip(contrast, -12, 28)
+    aggregate = (contrast[:, valid] > 3).mean(axis=1) - .012*np.abs(offsets)
+    best_index = int(np.argmax(aggregate))
+    global_shift = offsets[best_index]
+    support = float((contrast[best_index, valid] > 3).mean())
+    knot_positions = []
+    deltas = []
+    for take in np.array_split(np.flatnonzero(valid), min(10, max(2, round((stop-start)/50)))):
+        local = (contrast[:, take] > 3).mean(axis=1) - .055*np.abs(offsets-global_shift)
+        best = int(np.argmax(local))
+        if len(take) >= 6 and local[best] > .36:
+            knot_positions.append(float(np.median(positions[take])))
+            deltas.append(float(offsets[best]))
+    if support >= .33:
+        delta = (np.interp(rule.knots, knot_positions, deltas)
+                 if len(knot_positions) >= 2 else global_shift)
+        return Rule(rule.axis, rule.knots, rule.curve + delta, rule.start, rule.stop,
+                    support, rule.source + "_and_printed_ridge")
+    return Rule(rule.axis, rule.knots, rule.curve, rule.start, rule.stop, support)
+
+
+def refine(image, rotation, shape, rows, rails):
+    gray = cv2.cvtColor(np.ascontiguousarray(np.rot90(image, rotation)), cv2.COLOR_BGR2GRAY)
+    scale = (gray.shape[1]/shape[1], gray.shape[0]/shape[0])
+    middle_y = (rows[0].at(shape[1]/2)+rows[-1].at(shape[1]/2))/2
+    new_rows = []
+    for row in rows:
+        y = row.at(shape[1]/2)
+        xs = [rail.at(y) for rail in rails]
+        new_rows.append(refine_rule(gray, row, scale, xs[0], xs[-1], xs))
+    new_rails = []
+    for rail in rails:
+        x = rail.at(middle_y)
+        ys = [row.at(x) for row in new_rows]
+        new_rails.append(refine_rule(gray, rail, scale, ys[0], ys[-1], ys))
+    return new_rows, new_rails
+
+
+def align_printed_rows(image, rotation, shape, rows, rails):
+    """Align nearly straight separators against ink across multiple columns."""
+    gray = cv2.cvtColor(np.ascontiguousarray(np.rot90(image, rotation)), cv2.COLOR_BGR2GRAY)
+    sx,sy = gray.shape[1]/shape[1],gray.shape[0]/shape[0]
+    shifts, tilts = np.meshgrid(np.arange(-7,7.1,1.),np.arange(-6,6.1,2.))
+    shifts,tilts = shifts.ravel(),tilts.ravel()
+    offsets = 2.4
+    adjusted = []
+    for row in rows:
+        middle = row.at(shape[1]/2)
+        columns = np.array([rail.at(middle) for rail in rails])
+        if min(np.diff(columns))*sx < 12:
+            adjusted.append(row)
+            continue
+        xs = np.concatenate([np.linspace(a+3/sx,b-3/sx,18) for a,b in zip(columns,columns[1:])])
+        x = xs*sx
+        fraction = (xs-columns[0])/(columns[-1]-columns[0])
+        model_y = row.at(xs)*sy
+        linear_y = np.interp(xs,columns[[0,-1]],row.at(columns[[0,-1]]))*sy
+        ys = linear_y + shifts[:,None] + tilts[:,None]*(fraction-.5)
+        ys = np.vstack((ys,model_y))
+        xmap = np.broadcast_to(x,ys.shape).astype(np.float32)
+        sample_maps = np.vstack((ys-offsets,ys,ys+offsets)).astype(np.float32)
+        samples = cv2.remap(gray,np.tile(xmap,(3,1)),sample_maps,
+                            cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+        above,center,below = np.split(samples,3)
+        contrast = np.minimum(above,below)-center
+        votes = (contrast>4).reshape(len(ys),len(rails)-1,18).mean(axis=2)
+        score = .6*votes.mean(axis=1)+.4*np.sort(votes,axis=1)[:,1]
+        best = int(np.argmax(score[:-1]-.004*np.abs(shifts)-.002*np.abs(tilts)))
+        if score[best] < max(.52,score[-1]+.075) or (votes[best]>.40).sum()<len(rails)-2:
+            adjusted.append(row)
+            continue
+        # Only use the model outside the observed section, with a smooth transition
+        # at the endpoints. The new geometry remains shared across cells.
+        ends = row.at(columns[[0,-1]]) + (shifts[best]+tilts[best]*np.array([-.5,.5]))/sy
+        span_fraction = (row.knots-columns[0])/(columns[-1]-columns[0])
+        curve = ends[0]+np.diff(ends)[0]*span_fraction
+        adjusted.append(Rule(row.axis,row.knots,curve,row.start,row.stop,
+                             max(row.support,float(score[best])),"printed_ink_aligned"))
+    return adjusted
+
+
+def recover_rows(image, rotation, shape, rows, rails):
+    """Look between consecutive rows for a narrow ridge spanning the columns."""
+    gray = cv2.cvtColor(np.ascontiguousarray(np.rot90(image, rotation)), cv2.COLOR_BGR2GRAY)
+    sx, sy = gray.shape[1]/shape[1], gray.shape[0]/shape[0]
+    center = shape[1]/2
+    recovered = []
+    for upper, lower in zip(rows, rows[1:]):
+        recovered.append(upper)
+        first, last = upper.at(center), lower.at(center)
+        distance = last-first
+        if distance < 20:
+            continue
+        columns = np.array([rail.at((first+last)/2) for rail in rails])
+        chunks = [np.linspace(x0+3,x1-3,max(6, min(60,round((x1-x0)*.65))))
+                  for x0,x1 in zip(columns, columns[1:])]
+        if min(np.diff(columns)) < 8:
+            continue
+        xs = np.concatenate(chunks)
+        n = round(distance)+1
+        fraction = np.linspace(0,1,n)
+        ys = upper.at(xs) + fraction[:,None]*(lower.at(xs)-upper.at(xs))
+        values = cv2.remap(gray, np.broadcast_to(xs*sx, ys.shape).astype(np.float32),
+                           (ys*sy).astype(np.float32), cv2.INTER_LINEAR,
+                           borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+        ridges = np.minimum(values[:-4],values[4:])-values[2:-2] > 6
+        offsets = np.cumsum([0, *map(len, chunks)])
+        votes = np.array([ridges[:,a:b].mean(axis=1) for a,b in zip(offsets,offsets[1:])]).T
+        strengths = (votes >= .49).sum(axis=1)
+        choices = np.flatnonzero((strengths >= len(rails)-2) & (votes[:,0] >= .44)
+                                 & (votes[:,1] >= .53) & (votes.mean(axis=1) >= .49))
+        peaks = []
+        for index in sorted(choices, key=lambda i: -votes[i].mean()):
+            i = index+2
+            if min(i,n-1-i) < 8 or any(abs(i-other)<8 for other in peaks):
+                continue
+            peaks.append(i)
+        knots = np.unique(np.r_[upper.knots,lower.knots])
+        for i in sorted(peaks):
+            f = fraction[i]
+            curve = upper.at(knots)*(1-f)+lower.at(knots)*f
+            recovered.append(Rule(0,knots,curve,round(columns[0]),round(columns[-1]),
+                                  float(votes[i-2].mean()),"printed_ridge_between_rows"))
+    recovered.append(rows[-1])
+    for first in (True,False):
+        outer = recovered[0 if first else -1]
+        ends = [rail.start if first else rail.stop for rail in rails[:2]]
+        distances = [y-outer.at(rail.at(y)) for rail,y in zip(rails[:2],ends)]
+        distance = float(np.median(distances))
+        if (first and distance > -9) or (not first and distance < 9) or abs(distance) > 38:
+            continue
+        y = outer.at(center)+distance
+        zones = [r.at(y) for r in rails]
+        if min(np.diff(zones)) < 8:
+            continue
+        xs = np.concatenate([np.linspace(a+3,b-3,32) for a,b in zip(zones,zones[1:])])
+        offsets = np.arange(distance-8,distance+8.1,.5)
+        samples = ridge_scores(gray, xs, outer.at(xs), 0, offsets, (sx,sy)).astype(np.float32)
+        votes = (np.minimum(samples[:-8],samples[8:])-samples[4:-4] > 6).reshape(-1,len(rails)-1,32).mean(axis=2)
+        scores = votes.mean(axis=1) - .012*np.abs(offsets[4:-4]-distance)
+        index = int(scores.argmax())
+        if (abs(offsets[index+4]) < 7 or scores[index] < .49
+                or votes[index,0] < .50 or votes[index,1] < .55
+                or (votes[index] >= .50).sum() < len(rails)-2):
+            continue
+        added = Rule(0, outer.knots, outer.curve+offsets[index+4], round(zones[0]),
+                     round(zones[-1]), float(votes[index].mean()), "printed_ridge_at_table_end")
+        if first:
+            recovered.insert(0,added)
+        else:
+            recovered.append(added)
+    return recovered
+
+
+def _row_samples(rule, start, end):
+    positions = np.linspace(start,end,9)
+    if rule.source not in ("fold_ridge_traced","header_ridge_recovered"):
+        return positions
+    left,right = sorted((start,end))
+    anchors = np.linspace(left,right,9)
+    knots = rule.knots[(rule.knots>left)&(rule.knots<right)]
+    if not len(knots):
+        return positions
+    y = rule.at(knots)
+    locked = {0,8}
+    # Keep the vertex count used by callers and make room for sharp bends.
+    for _ in range(2):
+        error = np.abs(y-np.interp(knots,anchors,rule.at(anchors)))
+        index = int(error.argmax())
+        if error[index] < .4:
+            break
+        replace = min((i for i in range(1,8) if i not in locked),
+                      key=lambda i: abs(anchors[i]-knots[index]))
+        if not anchors[replace-1] < knots[index] < anchors[replace+1]:
+            break
+        anchors[replace] = knots[index]
+        locked.add(replace)
+    return anchors if start<end else anchors[::-1]
+
+
+def polygon_grid(rows, rails):
+    # Adjacent cells share the very same curve on a common boundary.
+    x = np.broadcast_to([r.at(0) for r in rails], (len(rows), len(rails))).copy()
+    for _ in range(7):
+        y = np.array([r.at(pos) for r, pos in zip(rows, x)])
+        x = np.array([r.at(pos) for r, pos in zip(rails, y.T)]).T
+    if np.any(np.diff(x, axis=1) < 4) or np.any(np.diff(y, axis=0) < 5):
+        return []
+    cells = []
+    for j in range(len(rows)-1):
+        for i in range(len(rails)-1):
+            xt = _row_samples(rows[j],x[j,i],x[j,i+1])
+            xb = _row_samples(rows[j+1],x[j+1,i+1],x[j+1,i])
+            yr = np.linspace(y[j,i+1], y[j+1,i+1], 9)
+            yl = np.linspace(y[j+1,i], y[j,i], 9)
+            cells.append(np.column_stack((
+                np.r_[xt, rails[i+1].at(yr)[1:-1], xb, rails[i].at(yl)[1:-1]],
+                np.r_[rows[j].at(xt), yr[1:-1], rows[j+1].at(xb), yl[1:-1]],
+            )))
+    return cells
+
+
+def map_cells(cells, roi, rotation, shape):
+    x0, y0, x1, y1 = roi
+    w, h = x1-x0, y1-y0
+    ow, oh = (h, w) if rotation % 2 else (w, h)
+    mapped = []
+    for cell in cells:
+        x = (cell[:,0]+.5)*ow/shape[1]-.5
+        y = (cell[:,1]+.5)*oh/shape[0]-.5
+        x, y = ((x, y), (w-1-y, x), (w-1-x, h-1-y), (y, h-1-x))[rotation]
+        mapped.append(np.column_stack((np.clip(x,0,w-1)+x0, np.clip(y,0,h-1)+y0)).tolist())
+    return mapped
