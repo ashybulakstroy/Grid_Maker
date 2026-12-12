@@ -1,0 +1,150 @@
+"""Optional upright four-column path. Fall back to the standard solver on uncertainty."""
+import time
+
+import cv2
+import numpy as np
+
+import printed_rule_grid as grid
+import receipt_grid_pipeline as pipeline
+from receipt_roi_validator import MEAN, STD, ReceiptValidator
+
+
+_RGB = (np.arange(256, dtype=np.float32)[:, None, None] / 255 - MEAN) / STD
+
+
+class FastDetector(ReceiptValidator):
+    """Apply the same PicoDet normalization once per possible channel value."""
+
+    def table(self, im):
+        h, w = im.shape[:2]
+        small = cv2.resize(im, (608, 800), interpolation=cv2.INTER_CUBIC)
+        image = cv2.LUT(cv2.cvtColor(small, cv2.COLOR_BGR2RGB), _RGB)
+        pred, count = self.session.run(None, {
+            "image": np.ascontiguousarray(image.transpose(2, 0, 1)[None]),
+            "scale_factor": np.array([[800/h, 608/w]], np.float32),
+        })
+        return [{"score": float(v[1]), "xyxy": v[2:6].tolist()}
+                for v in pred[:int(count[0])] if int(v[0]) == 0 and v[1] >= .5]
+
+
+class _Detected:
+    """Cache only the current full frame. Paper crops need their own detections."""
+
+    def __init__(self, detector, image):
+        self.detector = detector
+        self.image = image
+        self.tables = detector.table(image)
+
+    def table(self, image):
+        return self.tables if image is self.image else self.detector.table(image)
+
+
+def _strokes(ink):
+    a = cv2.dilate(ink, np.ones((3, 1), np.uint8))
+    a = cv2.morphologyEx(a, cv2.MORPH_CLOSE, np.ones((1, 3), np.uint8))
+    return cv2.morphologyEx(a, cv2.MORPH_OPEN, np.ones((1, 42), np.uint8))
+
+
+def _spans(mask):
+    # Same gap tolerance and aspect test as mask_rules, without curve fitting.
+    gap = max(5, round(mask.shape[1] * .04)) | 1
+    joined = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, gap), np.uint8))
+    contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return [w - 1 for _, _, w, h in map(cv2.boundingRect, contours) if w >= 2*h]
+
+
+def _screen(crop):
+    h, w = crop.shape[:2]
+    gray = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY),
+                      (600, round(600*h/w)), interpolation=cv2.INTER_LINEAR)
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                cv2.THRESH_BINARY_INV, 15, 5)
+    ink[:, :12] = ink[:, -12:] = 0
+    vertical = _strokes(ink.T.copy())
+    lengths = _spans(vertical)
+    longest = max(lengths, default=0)
+    rails = [x for x in lengths if x >= .71*longest]
+    if longest < .70 * len(gray) or len(rails) != 5:
+        return None, "vertical_profile"
+    # The amount box can extend two rails by about one row. A larger
+    # discrepancy suggests an occlusion or a missing end of the table.
+    if longest - min(rails) > .16 * gray.shape[1]:
+        return None, "uneven_columns"
+    horizontal = _strokes(ink)
+    horizontal[vertical.T != 0] = 0
+    spans = [x for x in _spans(horizontal) if x >= .18 * gray.shape[1]]
+    complete = sum(x >= .60 * gray.shape[1] for x in spans)
+    # Allow the total box plus one split horizontal separator.
+    fragments = sum(x < .75 * gray.shape[1] for x in spans)
+    if complete < 3 or complete * 2 < len(spans) or fragments > 3:
+        return None, "broken_rows"
+    return (horizontal, vertical), "eligible"
+
+
+def _candidate(image, tables, audit):
+    if len(tables) != 1:
+        audit["decision"] = "table_count"
+        return
+    roi, edges = pipeline.area_for_table(image, tables[0])
+    x, y, u, v = roi
+    if edges or u <= x or not .38 < (v-y)/(u-x) < 2.6:
+        audit["decision"] = "shape_or_edge"
+        return
+    crop = image[y:v, x:u]
+    masks, audit["decision"] = _screen(crop)
+    if masks is None:
+        return
+    audit["screen_ms"] = pipeline.elapsed(audit["start"])
+    horizontal, vertical = masks
+    shape = horizontal.shape
+    rows = grid.mask_rules(horizontal != 0, 0)
+    rails = grid.mask_rules(vertical.T != 0, 1)
+    fit = grid.select_rules(rows, rails, shape, set())
+    if not fit or len(fit[1]) != 5:
+        audit["decision"] = "profile_failed"
+        return
+    rows, rails, _, error = fit
+    for rule in [*rows, *rails]:
+        rule.source = rule.source.replace("unet_mask", "morphology")
+    result = pipeline.blank_result()
+    result.update(roi=roi, route="geometry", receipt_length="unknown")
+    timings = result["timings_ms"]
+    timings["trace"] = pipeline.elapsed(audit["start"]) - audit["screen_ms"]
+    start = time.perf_counter()
+    rows, rails = grid.refine(crop, 0, shape, rows, rails)
+    rows = grid.recover_rows(crop, 0, shape, rows, rails)
+    timings["pixel_refinement"] = pipeline.elapsed(start)
+    pipeline._finalize_grid(result, rows, rails, shape, roi, 0, error, [])
+    if result["state"] != "candidate_supported":
+        audit["decision"] = "grid_failed"
+        return
+    start = time.perf_counter()
+    result["total_row"] = pipeline.total_row(image, result)
+    timings["total_row"] = pipeline.elapsed(start)
+    if result["total_row"]["state"] != "boxed_candidate":
+        audit["decision"] = "total_failed"
+        return
+    audit["decision"] = "geometry"
+    return result
+
+
+def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallback=None,
+                 refine_folds=False, compare_folds=False):
+    begin = time.perf_counter() if begin is None else begin
+    start = time.perf_counter()
+    detected = _Detected(detector, image)
+    detection_ms = pipeline.elapsed(start)
+    audit = {"start": time.perf_counter(), "decision": "fold_mode"}
+    result = None
+    if not (refine_folds or compare_folds):
+        result = _candidate(image, detected.tables, audit)
+    audit["attempt_ms"] = pipeline.elapsed(audit.pop("start"))
+    audit.setdefault("screen_ms", audit["attempt_ms"])
+    if result is None:
+        result = pipeline.solve(image, detected, segmenter, begin=begin,
+                                missing_table_fallback=missing_table_fallback,
+                                refine_folds=refine_folds, compare_folds=compare_folds)
+    result["routing"] = audit
+    result["timings_ms"]["picodet"] = detection_ms
+    result["timings_ms"]["internal_total"] = pipeline.elapsed(begin)-result.get("comparison_only_ms", 0)
+    return result

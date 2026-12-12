@@ -145,10 +145,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("photo",type=Path)
     parser.add_argument("--refine-folds",action="store_true")
+    parser.add_argument("--fast-grid", action="store_true",
+                        help="Try screened four-column geometry before U-Net")
     args = parser.parse_args()
     cv2.setNumThreads(4)
     paper_model = FairScanPaper()
-    detector,segmenter = ReceiptValidator(allow_spinning=False),model()
+    solver, detector_type = solve, ReceiptValidator
+    if args.fast_grid:
+        from fast_receipt_grid import solve_routed, FastDetector
+        solver, detector_type = solve_routed, FastDetector
+    detector,segmenter = detector_type(allow_spinning=False),model()
     blank = np.full((256,192,3),255,np.uint8)
     paper_model.locate(blank)
     detector.table(blank)
@@ -158,7 +164,7 @@ def main():
     if image is None:
         parser.exit(2, f"Не удалось прочитать {args.photo}\n")
     read_ms = elapsed(begin)
-    result = solve(image,detector,segmenter,begin=begin,
+    result = solver(image,detector,segmenter,begin=begin,
                    missing_table_fallback=LongReceiptFallback(paper_model),
                    refine_folds=args.refine_folds)
     result["timings_ms"]["read_decode"] = read_ms

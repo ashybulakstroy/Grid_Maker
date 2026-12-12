@@ -50,6 +50,28 @@ lock-файл и нужны для FairScan.
   <https://github.com/pynicolas/fairscan-segmentation-model/releases> (GPL-3.0)
   и сохраняется под именем `models/receipt_detectors/fairscan.pt`.
 
+## Быстрый режим
+
+`.venv\Scripts\python.exe App\grid\long_receipt_grid.py --fast-grid "путь к фото"`
+
+Для одной таблицы без обрезанных краёв режим проверяет пять вертикальных
+границ, их длину и разрывы горизонтальных линий. Если профиль подходит,
+сетка строится по печатным линиям. При отказе проверок сетки или области
+итога используется обычный маршрут. При `--refine-folds` геометрия пропускается.
+В JSON поле `routing.decision` содержит причину выбора, `routing.screen_ms` —
+время отбора после детектора, `routing.attempt_ms` включает и сам отбор.
+
+Контрольный бенчмарк из корня проекта (основная подборка требует
+`C:\Work\Prj_36_OCR2\data\output`):
+
+```bat
+.venv\Scripts\python.exe scripts\benchmark_cpu_routes.py gate 5 tuned screen
+.venv\Scripts\python.exe scripts\benchmark_cpu_routes.py fullgate 3 tuned screen
+.venv\Scripts\python.exe scripts\report_fast_grid.py
+```
+
+Сырые результаты находятся в TEMP, автономный отчёт — в `reports/fast_grid.html`.
+
 ## Запуск
 
 Главный модуль:
