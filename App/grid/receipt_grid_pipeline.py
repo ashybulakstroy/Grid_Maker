@@ -75,6 +75,16 @@ def solve(image, detector, segmenter, *, begin=None, missing_table_fallback=None
             retry["initial_timings_ms"] = result["timings_ms"]
             result = retry
         result["timings_ms"]["retry"] = elapsed(started)
+    if not result["cells"] and not result.get("partial_grid") and "missing_table_on_regular_paper" in result["reasons"]:
+        from grid_recovery import locate_missing
+        review = locate_missing(image,segmenter)
+        if review:
+            result["partial_grid"] = dict(review,status="review_required")
+    if result.get("partial_grid") and not result["cells"]:
+        partial = result["partial_grid"]
+        result.update({k:partial[k] for k in ("row_count","columns","cells")})
+        result["header_rows"] = int(partial.get("reason") != "header_gap")
+        result["total_row"] = total_row(image,result,review=True)
     result.pop("_attempted_roi", None)
     result.pop("_attempted_compact", None)
     start = time.perf_counter()
@@ -369,6 +379,9 @@ def fit_grid_roi(image, segmenter, roi, edges, *, result=None, resolution=None, 
     gray = cv2.cvtColor(np.ascontiguousarray(np.rot90(crop, rotation)), cv2.COLOR_BGR2GRAY)
     rows,rails = refine(gray,0,shape,rows,rails)
     rows = recover_rows(gray,0,shape,rows,rails)
+    if rotation == 0 and len(rows) >= 2:
+        from grid_recovery import split_header
+        rows = split_header(crop,segmenter,shape,rows,rails,mask)
     if align_ink:
         rows = align_printed_rows(crop,rotation,shape,rows,rails)
     timings["pixel_refinement"] = elapsed(start)

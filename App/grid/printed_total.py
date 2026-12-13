@@ -3,8 +3,8 @@ import cv2
 import numpy as np
 
 
-def total_row(image, grid):
-    if not grid["cells"] or grid["state"] == "not_confident":
+def total_row(image, grid, *, review=False):
+    if not grid["cells"] or (not review and grid["state"] == "not_confident"):
         return {"state": "grid_unavailable"}
     columns = grid["columns"]
     if columns != 4:
