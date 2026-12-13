@@ -22,7 +22,7 @@ class FastestGrid:
     def solve(self, image):
         return self.solve_with_prefetch(image, None)
 
-    def solve_with_prefetch(self, image, prefetch):
+    def solve_with_prefetch(self, image, prefetch, *, segmenter=None):
         h, w = image.shape[:2]
         small = cv2.resize(image, (160, 224), interpolation=cv2.INTER_LINEAR)
         x = np.ascontiguousarray(small.transpose(2, 0, 1)[None], dtype=np.float32) / 255
@@ -33,7 +33,7 @@ class FastestGrid:
             or np.any((coords < 0) | (coords > 1))
         ):
             return None, "invalid_bounds"
-        return improved(image, coords * [w, h, w, h], prefetch=prefetch)
+        return improved(image, coords * [w, h, w, h], prefetch=prefetch, segmenter=segmenter)
 
 
 def rails(im, box, *, expanded=False):
@@ -162,7 +162,24 @@ def repair(im, e, fragmented):
         return result
 
 
-def improved(im, box, *, prefetch=None):
+def _direct_long_grid(image, bounds, segmenter):
+    aspect = (bounds[3] - bounds[1]) / (bounds[2] - bounds[0])
+    size = 384 if aspect < 2 else 448 if aspect < 2.4 else 576
+    roi, edges = pipeline.area_for_table(image, dict(xyxy=bounds))
+    result = pipeline.fit_grid_roi(image, segmenter, roi, edges, resolution=size)
+    if result["state"] != "candidate_supported" or result.get("columns") != 4:
+        return
+    ys = np.asarray(result["cells"]).reshape(-1, 2)[:, 1]
+    pitch = np.ptp(ys) / result["row_count"]
+    if max(abs(ys.min() - bounds[1]), abs(ys.max() - bounds[3])) >= .55 * pitch:
+        return
+    result["total_row"] = pipeline.total_row(image, result)
+    if result["total_row"]["state"] == "boxed_candidate":
+        result.update(route="direct", receipt_length="unknown")
+        return result
+
+
+def improved(im, box, *, prefetch=None, segmenter=None):
     e = rails(im, box)
     if e is None:
         e = rails(im, box, expanded=True)
@@ -185,8 +202,13 @@ def improved(im, box, *, prefetch=None):
             return None, "end_rows"
     if not result:
         fragmented = audit["decision"] == "broken_rows"
-        if prefetch and fragmented and e[3] - e[1] > 1.75 * w:
-            prefetch()
+        if fragmented and e[3] - e[1] > 1.75 * w:
+            if segmenter is not None:
+                direct = _direct_long_grid(im, e, segmenter)
+                if direct is not None:
+                    return direct, "direct_unet"
+            if prefetch:
+                prefetch()
         result = repair(im, e, fragmented)
         if result:
             return result, "repair"

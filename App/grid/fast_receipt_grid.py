@@ -186,7 +186,7 @@ def _timed_detection(detector, image):
 
 
 def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallback=None,
-                 overlap_long=True,
+                 overlap_long=True, direct_long=True,
                  refine_folds=False, compare_folds=False):
     begin = time.perf_counter() if begin is None else begin
     start = time.perf_counter()
@@ -205,9 +205,11 @@ def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallba
     if not (refine_folds or compare_folds) and getattr(detector, "fastest", None) is not None:
         try:
             fast = detector.fastest
-            if (overlap_long and getattr(detector, "backend", "cpu") != "cpu"
-                    and hasattr(fast, "solve_with_prefetch")):
-                result, audit["fastest_decision"] = fast.solve_with_prefetch(image, prefetch)
+            if hasattr(fast, "solve_with_prefetch"):
+                parallel = overlap_long and getattr(detector, "backend", "cpu") != "cpu"
+                result, audit["fastest_decision"] = fast.solve_with_prefetch(
+                    image, prefetch if parallel else None,
+                    segmenter=segmenter if direct_long else None)
             else:
                 result, audit["fastest_decision"] = fast.solve(image)
         except Exception as exc:

@@ -109,7 +109,7 @@ def main(group):
                         t = time.perf_counter()
                         im = read_image(path)
                         u = time.perf_counter()
-                        r = solve(im,det,seg,missing_table_fallback=fallback,overlap_long=mode=='overlap')
+                        r = solve(im,det,seg,missing_table_fallback=fallback,direct_long=False,overlap_long=mode=='overlap')
                         end = time.perf_counter()
                     finally:
                         outer.repair = original
