@@ -126,9 +126,25 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
             and expanded[3]-expanded[1] <= 2.65*(expanded[2]-expanded[0])):
         # A wider crop can include both table edges in one U-Net pass.
         regions = (expanded, roi)
-    for region in regions:
-        candidate = fit_grid_roi(image,segmenter,region,[],resolution=768,
-                                 tile_aspect=1.45,align_ink=True,refine_folds=refine_folds)
+    # Two overlapping windows can cover moderately elongated portrait tables.
+    # Keep the original 768 retries if the cheaper candidate fails validation.
+    attempts = [(region, 768, 1.45, False) for region in regions]
+    if (not refine_folds and 2.65 < (b-t)/(r-l) <= 2.04*1.70
+            and getattr(segmenter, "compact_retry", True)):
+        if (previous.get("route") == "fairscan_tiled"
+                and previous["reasons"] == ["grid_profile_missing"]):
+            attempts.insert(0, (roi, 640, 2.04, True))
+        elif (previous.get("route") == "picodet"
+              and previous["reasons"] == ["weak_printed_support"]):
+            attempts.insert(0, (roi, 512, 2.04, False))
+    for region, size, aspect, enhance in attempts:
+        source = image
+        if enhance:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            enhanced = cv2.createCLAHE(2.0, (12, 12)).apply(gray)
+            source = cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
+        candidate = fit_grid_roi(source,segmenter,region,[],resolution=size,
+                                 tile_aspect=aspect,align_ink=True,refine_folds=refine_folds)
         if (not refine_folds and region == roi and previous.get("route") == "fairscan_tiled"
                 and candidate.get("tile_count", 1) >= 3
                 and expanded[3]-expanded[1] > 2.65*(expanded[2]-expanded[0])
@@ -146,6 +162,8 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
             continue
         if total_row(image,candidate)["state"] != "boxed_candidate":
             continue
+        if size != 768:
+            candidate["retry_method"] = "two_tiles_clahe" if enhance else "two_tiles"
         for key in ("paper","receipt_length","table_ratio"):
             if key in previous:
                 candidate[key] = previous[key]
