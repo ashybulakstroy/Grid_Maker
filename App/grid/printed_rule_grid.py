@@ -276,6 +276,57 @@ def refine_rule(gray, rule, scale, start, stop, crossings):
     return Rule(rule.axis, rule.knots, rule.curve, rule.start, rule.stop, support)
 
 
+def refine_name_separator(gray, shape, rows, rails):
+    """Follow the continuous printed rule when the number column bulges into text."""
+    if len(rails)!=5 or len(rows)<6 or any(r.source=="image_edge" for r in rails[:3]):
+        return
+    sx, sy = gray.shape[1]/shape[1], gray.shape[0]/shape[0]
+    rule=rails[1]
+    ends = [r.at(shape[1]/2) for r in (rows[0], rows[-1])]
+    top, bottom = rows[0].at(rule.at(ends[0])), rows[-1].at(rule.at(ends[1]))
+    if (bottom-top)*sy < 160:
+        return
+    y=np.linspace(top,bottom,32)
+    span=rails[2].at(y)-rails[0].at(y)
+    if span.min()<=0 or np.ptp((rule.at(y)-rails[0].at(y))/span)<.014:
+        return
+    # Compare both sides of the stroke in photo pixels. A letter stem may
+    # have high contrast but seldom extends across an entire strip.
+    count=round((bottom-top)*sy/18)
+    ys=np.linspace(top,bottom,count*18)
+    xs=(rule.at(ys)+.5)*sx-.5
+    shifts=np.arange(-8,8.1,.5)
+    xx=(xs[None,:]+shifts[:,None]).astype('f')
+    yy=np.broadcast_to((ys+.5)*sy-.5,xx.shape).astype('f')
+    strip=cv2.remap(gray,xx,yy,cv2.INTER_LINEAR,borderMode=cv2.BORDER_REPLICATE).astype('f')
+    ridge=np.minimum(strip[:-8],strip[8:])-strip[4:-4]
+    shifts=shifts[4:-4]
+    score=np.clip((ridge-2)/9,0,1).reshape(len(shifts),count,18).mean(axis=2).T
+    # Bound local changes in direction and prefer the existing mesh on ties.
+    cost=np.abs(shifts[:,None]-shifts[None,:])
+    penalty=np.where(cost<=1.5,cost*.10,100)
+    path=score-.012*np.abs(shifts)
+    parents=np.zeros(path.shape,int)
+    for i in range(1,count):
+        options=path[i-1,:,None]-penalty
+        parents[i]=options.argmax(axis=0)
+        path[i]+=options.max(axis=0)
+    idx=np.empty(count,int)
+    idx[-1]=path[-1].argmax()
+    for i in range(count-1,0,-1):
+        idx[i-1]=parents[i,idx[i]]
+    delta=shifts[idx]
+    support=score[np.arange(count),idx]
+    gain=support-score[:,len(shifts)//2]
+    strong=(delta<=-1.5)&(support>.45)&(gain>.20)
+    if not np.any(strong[2:] & strong[1:-1] & strong[:-2]):
+        return
+    centers=ys.reshape(count,18).mean(axis=1)
+    knots=np.unique(np.r_[rule.knots,centers])
+    curve=rule.at(knots)+np.interp(knots,centers,delta)/sx
+    rails[1]=Rule(1,knots,curve,rule.start,rule.stop,rule.support,"printed_name_separator")
+
+
 def refine(image, rotation, shape, rows, rails):
     gray = image if rotation == 0 and image.ndim == 2 else cv2.cvtColor(
         np.ascontiguousarray(np.rot90(image, rotation)), cv2.COLOR_BGR2GRAY)

@@ -24,7 +24,7 @@ def render(out):
     <h1>Проверка цифр после нарезки сетки</h1>''']
     body.append(f"<h2>Совпало {matched} из {checked} · Всего фото {len(results)}</h2>")
     body.append(f"<p>Сразу {counts['match']} · После повторного OCR ещё {counts['recovered']}. "
-                "Второй проход использует те же вырезки и исходный итог. Принимается только единственный согласованный набор чисел.</p>")
+                "Второй проход использует те же вырезки. Итог перечитывается только при ошибке разбора. Принимается только единственный согласованный набор чисел.</p>")
     body.append('''<p>Сумма произведений количества и цены по всем строкам, включая НДС, сверяется с отдельно прочитанным итогом. Допуск 0,01. Совпадение не гарантирует точность каждой цифры. При скрытой шапке проверяем с первого товара.</p>
     <p>НДС проверяется отдельно по подписи последней строки. Если ставка не прочитана, OCR2 по умолчанию использует 16%. Допуск 1. В таблице под каждой вырезкой показан ответ OCR и уверенность модели.</p>
     <select id="status"><option value="">Все результаты</option>''')
@@ -40,6 +40,17 @@ def render(out):
             return escape(str(v)) if v is not None and v!='' else '<b>пусто</b>'
         s=r.get('final_status',r['status'])
         retry=r.get('second_pass') or {}
+        adaptive={}
+        for item in retry.get('adaptive',[]):
+            adaptive.setdefault((item['row_id'],item['field']),[]).append(
+                f"{item['margin']} пикс. → {val(item['text'])}")
+        review=retry.get('price_review') or {}
+        e5=review.get('tesseract') or {}
+        price_reads={}
+        for item in review.get('observations',[]):
+            price_reads.setdefault(item['row_id'],[]).append('Без ₸ '+val(item['text']))
+        for item in e5.get('candidates',[]):
+            price_reads.setdefault(item['row_id'],[]).append('Tesseract '+val(item['text']))
         verified=retry.get('verified',{})
         selected={row['row_id']:row for row in verified.get('rows',[])}
         reread={row['row_id']:row for row in retry.get('rows',[])}
@@ -59,9 +70,18 @@ def render(out):
             if retry:
                 body.append(f"<p>Первый проход — {escape(LABELS[r['status']])}. Второй проход — {val(retry['status'])}.</p>")
                 if verified:
-                    body.append(f"<p>Повторный расчёт {val(verified['computed_total'])} · НДС {val(verified['vat']['status'])}</p>")
+                    body.append(f"<p>Принятый итог {val(verified['total'])} · Повторный расчёт {val(verified['computed_total'])} · НДС {val(verified['vat']['status'])}</p>")
+                if adaptive:
+                    body.append('<p>Адаптивный поиск цифр. Ширина маски указана для поиска области текста. OCR читает исходные пиксели.</p>')
+                    if (0,'total') in adaptive:
+                        body.append('<p>Итог · '+' · '.join(adaptive[0,'total'])+'</p>')
                 if retry.get('error') or retry.get('errors'):
                     body.append(val(retry.get('error') or retry['errors']))
+                if review:
+                    body.append(f"<p>Дополнительная проверка цен · Tesseract {val(e5.get('status'))}. "
+                                "В таблице показаны варианты чтения. Принятые значения отмечены отдельно.</p>")
+                    if e5.get('error'):
+                        body.append(val(e5['error']))
             body.append(f"""<p>Итог на чеке {img('0_total')} {val(r['total'])} · Первый расчёт {val(r['computed'])}</p>
             <p>Последняя строка {img('0_label')} {val(r['vat_label'])} · Проверка НДС {escape(r['vat']['status'])}</p>""")
             targets={(x['row_id'],x['field']) for x in r['targets']}
@@ -77,6 +97,10 @@ def render(out):
                     more=''
                     if j in reread:
                         more+=f"<br>Поячеечно {val(reread[j]['cells'][k]['text'])}"
+                    if k=='price':
+                        more+=''.join('<br>'+v for v in dict.fromkeys(price_reads.get(j,[])))
+                    if (j,k) in adaptive:
+                        more+='<br>'+'<br>'.join(adaptive[j,k])
                     if j in selected:
                         more+=f"<br>Принято {val(selected[j]['cells'][k]['text'])}"
                     body.append(f"""<td>{img(f'{j}_{k}')}<br>{val(c['text'])} <small>{float(c['confidence'] or 0):.1%}</small>{mark}{more}</td>""")

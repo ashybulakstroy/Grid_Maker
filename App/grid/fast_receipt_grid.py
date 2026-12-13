@@ -164,6 +164,7 @@ def _candidate(image, tables, audit, *, rail_bounds=None):
     start = time.perf_counter()
     rows, rails = grid.refine(original, 0, shape, rows, rails)
     rows = grid.recover_rows(original, 0, shape, rows, rails)
+    grid.refine_name_separator(original, shape, rows, rails)
     timings["pixel_refinement"] = pipeline.elapsed(start)
     pipeline._finalize_grid(result, rows, rails, shape, roi, 0, error, [])
     if result["state"] != "candidate_supported":

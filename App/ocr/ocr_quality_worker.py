@@ -52,7 +52,44 @@ def line(img):
     return read_line(img) or dict(text='',confidence=0)
 
 
-def second_pass(jobs,receipt):
+def adaptive_region(image, margin):
+    # Only the detector sees a masked copy. OCR sees original pixels.
+    probe=image.copy()
+    bg=np.median(probe,axis=(0,1))
+    probe[:margin]=probe[-margin:]=bg
+    probe[:,:margin]=probe[:,-margin:]=bg
+    roi,info=crop_numeric_ink(probe)
+    x,y=map(int,info.get('offset',(0,0)))
+    h,w=roi.shape[:2]
+    return image[y:y+h,x:x+w].copy(),[x,y,w,h]
+
+
+def adaptive_read(images,missing,footer,book):
+    from App.ocr.p1_batch import read_cells
+    from App.ocr.engine import inference_lane
+    observations=[]
+    for margin in (1,2,3):
+        cells=[]
+        boxes={}
+        for j,k in missing:
+            pic,boxes[j,k]=adaptive_region(images[j,k],margin)
+            cells.append(BatchCell(pic,j,k,(0,0),[0,0,pic.shape[1],pic.shape[0]]))
+        if cells:
+            with inference_lane('table_numeric'):
+                values,_=read_cells(cells)
+            for j,k in missing:
+                raw=values[j,k]
+                book.add(j,k,raw['text'],raw.get('confidence'),f'adaptive_{margin}')
+                observations.append(dict(row_id=j,field=k,margin=margin,box=boxes[j,k],text=raw['text']))
+        if footer:
+            pic,box=adaptive_region(images[0,'total'],margin)
+            raw=line(crop_numeric_ink(pic)[0])
+            book.add_footer(raw['text'],raw.get('confidence'),f'adaptive_{margin}')
+            observations.append(dict(row_id=0,field='total',margin=margin,box=box,text=raw['text']))
+    return observations
+
+
+def second_pass(jobs,receipt,images,missing):
     """GridMesh_RapidOCR e8ebfd6 numeric path, using shared OCR2 APIs."""
     from App.ocr.p1_batch import read_cells
     from App.ocr.engine import inference_lane
@@ -76,11 +113,28 @@ def second_pass(jobs,receipt):
     matrix=solve_matrix(rows,book,Decimal(receipt['vat']['rate_percent']))
     result=dict(status=matrix['status'],rows=rows,observations=obs['observations'],
                 errors=obs['errors'],matrix=matrix)
+    if not obs['errors'] and matrix['status'] in ('no_solution','insufficient_candidates'):
+        from price_review import add_price_observations
+        result['initial_matrix']=matrix
+        for row in receipt['rows']:
+            for field,c in row['cells'].items():
+                book.add(row['row_id'],field,c['text'],c.get('confidence'),'primary_batch')
+        result['price_review']=add_price_observations(jobs,receipt,rows,book)
+        matrix=solve_matrix(rows,book,Decimal(receipt['vat']['rate_percent']))
+        result.update(matrix=matrix,status=matrix['status'])
+    footer=parse_number(receipt['total']) is None
+    if (missing or footer) and not obs['errors'] and matrix['status'] in ('no_solution','insufficient_candidates'):
+        result['before_adaptive']=matrix['status']
+        result['adaptive']=adaptive_read(images,missing,footer,book)
+        matrix=solve_matrix(rows,book,Decimal(receipt['vat']['rate_percent']))
+        result.update(matrix=matrix,status=matrix['status'])
     if obs['errors']:
         result['status']='error'
     elif matrix['status']=='unique_math_match':
         selected=deepcopy(receipt)
         solution,=matrix['solutions']
+        if footer:
+            selected['total']=solution['footer']
         by_id={a['row_id']:a for a in solution['assignments']}
         for row in selected['rows']:
             for field in row['cells']:
@@ -136,9 +190,9 @@ def evaluate(r):
             'match' if check['math_match'] else 'mismatch')
     targets=select_math_targets(items,total) if status=='mismatch' else []
     retry=None
-    if status in ('mismatch','incomplete') and parse_number(total) is not None:
+    if status in ('mismatch','incomplete'):
         try:
-            retry=second_pass(jobs,receipt)
+            retry=second_pass(jobs,receipt,images,missing)
         except Exception as exc:
             traceback.print_exc()
             retry=dict(status='error',error=str(exc))

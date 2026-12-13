@@ -12,7 +12,7 @@ from wired_table_rec.table_structure_unet import TSRUnet
 from printed_fold_repair import repair_fold
 from printed_total import total_row
 from printed_rule_grid import (
-    align_printed_rows, line_mask, map_cells, polygon_grid, recover_rows, refine, trace,
+    align_printed_rows, line_mask, map_cells, polygon_grid, recover_rows, refine, refine_name_separator, trace,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -384,6 +384,7 @@ def fit_grid_roi(image, segmenter, roi, edges, *, result=None, resolution=None, 
         rows = split_header(crop,segmenter,shape,rows,rails,mask)
     if align_ink:
         rows = align_printed_rows(crop,rotation,shape,rows,rails)
+    refine_name_separator(gray, shape, rows, rails)
     timings["pixel_refinement"] = elapsed(start)
     original_rows = rows
     if refine_folds or compare_folds:

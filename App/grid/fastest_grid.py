@@ -141,6 +141,7 @@ def repair(im, e, fragmented):
         rule.source = rule.source.replace("unet_mask", "morphology")
     rows, rails = grid.refine(original, 0, shape, rows, rails)
     rows = grid.recover_rows(original, 0, shape, rows, rails)
+    grid.refine_name_separator(original, shape, rows, rails)
     gaps = np.diff([r.at(center) for r in rows])
     # A tall item may contain wrapped text. Require extra evidence before
     # accepting a gap that might be two merged products.
