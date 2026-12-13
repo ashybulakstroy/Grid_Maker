@@ -179,6 +179,33 @@ def _candidate(image, tables, audit, *, rail_bounds=None):
     return result
 
 
+def _sideways_grid(image, fast):
+    """Try upright geometry and return all polygons in original photo coordinates."""
+    height, width = image.shape[:2]
+    for turn in (cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+        result, _ = fast.solve(cv2.rotate(image, turn))
+        if not result or result["state"] != "candidate_supported":
+            continue
+        if result.get("total_row", {}).get("state") != "boxed_candidate":
+            continue
+        l, t, r, b = result["roi"]
+        if turn == cv2.ROTATE_90_CLOCKWISE:
+            def restore(points):
+                return [[y, height-1-x] for x,y in points]
+            result.update(roi=[t,height-r,b,height-l], rotation_ccw=270)
+        else:
+            def restore(points):
+                return [[width-1-y, x] for x,y in points]
+            result.update(roi=[width-b,l,width-t,r], rotation_ccw=90)
+        result["cells"] = [restore(cell) for cell in result["cells"]]
+        for rule in result["rules"]:
+            rule["polyline"] = restore(rule["polyline"])
+        for key in ("amount", "label_region"):
+            if result["total_row"].get(key):
+                result["total_row"][key] = restore(result["total_row"][key])
+        return result
+
+
 def _timed_detection(detector, image):
     start = time.perf_counter()
     detected = _Detected(detector, image)
@@ -212,6 +239,10 @@ def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallba
                     segmenter=segmenter if direct_long else None)
             else:
                 result, audit["fastest_decision"] = fast.solve(image)
+            if result is None and image.shape[1] > 1.3 * image.shape[0]:
+                result = _sideways_grid(image, fast)
+                if result:
+                    audit["fastest_decision"] = "sideways_geometry"
         except Exception as exc:
             detector.fastest_error = str(exc)
             detector.fastest = None

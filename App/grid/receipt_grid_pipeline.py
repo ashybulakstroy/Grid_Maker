@@ -82,6 +82,8 @@ def solve(image, detector, segmenter, *, begin=None, missing_table_fallback=None
 def _retry_grid(image, detector, segmenter, previous, refine_folds):
     # Optional experimental policy. Standard callers retain both retry attempts.
     policy = getattr(segmenter, "retry_policy", None)
+    if previous.get("retry_skipped") == "partial_grid" and not refine_folds:
+        return
     if policy is not None and not refine_folds:
         if policy.skip(previous):
             previous["retry_skipped"] = "weak_vertical_support"
@@ -118,9 +120,25 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
     l,t,r,b = roi
     pad = round(min(r-l,b-t)/6)
     expanded = [max(0,l-pad),max(0,t-pad),min(image.shape[1],r+pad),min(image.shape[0],b+pad)]
-    for region in (roi, expanded):
+    regions = (roi, expanded)
+    if (not refine_folds and previous.get("tile_count", 1) > 1
+            and previous["reasons"] == ["grid_profile_missing"]
+            and expanded[3]-expanded[1] <= 2.65*(expanded[2]-expanded[0])):
+        # A wider crop can include both table edges in one U-Net pass.
+        regions = (expanded, roi)
+    for region in regions:
         candidate = fit_grid_roi(image,segmenter,region,[],resolution=768,
                                  tile_aspect=1.45,align_ink=True,refine_folds=refine_folds)
+        if (not refine_folds and region == roi and previous.get("route") == "fairscan_tiled"
+                and candidate.get("tile_count", 1) >= 3
+                and expanded[3]-expanded[1] > 2.65*(expanded[2]-expanded[0])
+                and set(candidate["reasons"]) == {"weak_printed_support", "table_end_uncertain"}
+                and getattr(segmenter, "skip_weak_expansion", True)):
+            # FairScan already covers the paper. Further expansion adds background.
+            box = previous["paper"]["box"]
+            if l <= box[0] and t <= box[1] and r >= box[2] and b >= box[3]:
+                previous["retry_skipped"] = "weak_full_paper_expansion"
+                return
         if candidate["state"] != "candidate_supported" or candidate["row_count"] < 3:
             continue
         points = np.asarray(candidate["cells"]).reshape(-1,2)
@@ -205,6 +223,14 @@ def fit_grid_roi(image, segmenter, roi, edges, *, result=None, resolution=None, 
     result["model_resolution"] = resolution
     if fitted is None:
         result["reasons"].append("grid_profile_missing")
+        if (result.get("route") == "picodet" and not edges and tiles == 1
+                and not (refine_folds or compare_folds)
+                and getattr(segmenter, "partial_recovery", True)):
+            from partial_grid import partial_grid
+            partial = partial_grid(mask, roi)
+            if partial:
+                result.update(partial_grid=partial, retry_skipped="partial_grid")
+                return result
         if (getattr(segmenter, "early_exit", False) and result.get("route") == "picodet"
                 and not edges and tiles == 1 and not (refine_folds or compare_folds)
                 and max(mask.shape) <= 2 * min(mask.shape)):
