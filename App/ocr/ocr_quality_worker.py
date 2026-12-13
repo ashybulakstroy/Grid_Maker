@@ -89,7 +89,7 @@ def adaptive_read(images,missing,footer,book):
     return observations
 
 
-def second_pass(jobs,receipt,images,missing):
+def second_pass(jobs,receipt,images,missing,thermal):
     """GridMesh_RapidOCR e8ebfd6 numeric path, using shared OCR2 APIs."""
     from App.ocr.p1_batch import read_cells
     from App.ocr.engine import inference_lane
@@ -126,6 +126,13 @@ def second_pass(jobs,receipt,images,missing):
     if (missing or footer) and not obs['errors'] and matrix['status'] in ('no_solution','insufficient_candidates'):
         result['before_adaptive']=matrix['status']
         result['adaptive']=adaptive_read(images,missing,footer,book)
+        matrix=solve_matrix(rows,book,Decimal(receipt['vat']['rate_percent']))
+        result.update(matrix=matrix,status=matrix['status'])
+    if thermal and not obs['errors'] and matrix['status'] in ('no_solution','insufficient_candidates'):
+        result['before_thermal']=matrix['status']
+        for item in thermal['prices']:
+            if item['min_score']>=.90 and item['templates'][:1]==[item['cnn']]:
+                book.add(item['row_id'],'price',item['text'],None,'thermal_masked',model='thermal_cnn')
         matrix=solve_matrix(rows,book,Decimal(receipt['vat']['rate_percent']))
         result.update(matrix=matrix,status=matrix['status'])
     if obs['errors']:
@@ -190,14 +197,16 @@ def evaluate(r):
             'match' if check['math_match'] else 'mismatch')
     targets=select_math_targets(items,total) if status=='mismatch' else []
     retry=None
+    from thermal_digits import review
+    thermal=review(im,r,images,total)
     if status in ('mismatch','incomplete'):
         try:
-            retry=second_pass(jobs,receipt,images,missing)
+            retry=second_pass(jobs,receipt,images,missing,thermal)
         except Exception as exc:
             traceback.print_exc()
             retry=dict(status='error',error=str(exc))
     final='recovered' if retry and retry.get('verified') else status
-    return dict(preview=overview(im,r),status=status,final_status=final,second_pass=retry,rows=check['rows'],total=total,computed=check['computed_total'] if not missing else None,
+    return dict(preview=overview(im,r),status=status,final_status=final,second_pass=retry,thermal=thermal,rows=check['rows'],total=total,computed=check['computed_total'] if not missing else None,
                 missing=missing,targets=targets,vat_label=vat_label,vat=check['vat'],
                 crops={f'{j}_{k}':base64.b64encode(cv2.imencode('.png',pic)[1]).decode()
                        for (j,k),pic in images.items()})

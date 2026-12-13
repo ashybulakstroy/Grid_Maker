@@ -40,6 +40,7 @@ def render(out):
             return escape(str(v)) if v is not None and v!='' else '<b>пусто</b>'
         s=r.get('final_status',r['status'])
         retry=r.get('second_pass') or {}
+        thermal=r.get('thermal') or {}
         adaptive={}
         for item in retry.get('adaptive',[]):
             adaptive.setdefault((item['row_id'],item['field']),[]).append(
@@ -47,6 +48,10 @@ def render(out):
         review=retry.get('price_review') or {}
         e5=review.get('tesseract') or {}
         price_reads={}
+        for item in thermal.get('prices',[]):
+            ranks=' / '.join(map(str,item['templates']))
+            price_reads.setdefault(item['row_id'],[]).append(
+                f"Термопечать · CNN {val(item['text'])} · позиция {item['index']+1} слева · шаблоны {ranks}")
         for item in review.get('observations',[]):
             price_reads.setdefault(item['row_id'],[]).append('Без ₸ '+val(item['text']))
         for item in e5.get('candidates',[]):
@@ -56,9 +61,20 @@ def render(out):
         reread={row['row_id']:row for row in retry.get('rows',[])}
         warning={'not_confident':' · Проверить восстановленную сетку',
                  'visible_part_only':' · Край кадра'}.get(r.get('grid_state'),'')
+        if thermal:
+            warning+=' · Полоса термопечати'
         body.append(f"""<details data-s="{escape(s)}"><summary>№{r['id']} · {escape(LABELS.get(s,s))}{warning} · {escape(Path(r['file']).name)}</summary><small>{escape(r['file'])}</small>""")
-        if warning:
+        if warning and r.get('reasons'):
             body.append('<p>'+escape(', '.join(r.get('reasons') or []))+'</p>')
+        if thermal:
+            body.append(f"<p>Возможный дефект термопечати на {thermal['x']/thermal['width']:.1%} ширины цены от левого края. "
+                        f"Проверено разделителей — {thermal['rules']}. Варианты показаны для проверки.</p>")
+            foot=thermal.get('footer')
+            if foot:
+                body.append(f"<p>Итог · цифра №{abs(foot['position'])} справа до запятой. "
+                            f"OCR {val(foot['observed'])} · шаблон {foot['digits'][0]}. Итог по шаблону не меняется.</p>")
+            if retry.get('before_thermal'):
+                body.append(f"<p>До проверки термопечати — {val(retry['before_thermal'])}. После — {val(retry['status'])}.</p>")
         if r.get('header_rows')==0:
             body.append('<p>Шапка скрыта. Строка 0 включена в расчёт.</p>')
         if r.get('preview'):
