@@ -131,6 +131,17 @@ class LongReceiptFallback:
             "long" if paper["ratio"]>=LONG_RATIO else "regular"
         )
         if kind=="long" and paper["tilt"]<=20:
+            if not (refine_folds or compare_folds) and self.resolution == 448 and self.tile_aspect == 2.04:
+                from receipt_grid_pipeline import _early_candidate
+                roi = paper_roi(image.shape, paper)
+                l,t,r,b = roi
+                if l > 0 and t > 0 and r < image.shape[1] and b < image.shape[0] and 2.65 < (b-t)/(r-l) <= 2.04*1.70:
+                    candidate = _early_candidate(image, segmenter, roi, 640, enhance=True)
+                    if candidate:
+                        candidate.update(route="fairscan_tiled", paper=paper, receipt_length=kind,
+                                         early_method="clahe")
+                        candidate["timings_ms"]["fairscan"] = paper_ms
+                        return candidate
             result = long_grid(image,paper,segmenter,resolution=self.resolution,
                                tile_aspect=self.tile_aspect,refine_folds=refine_folds,
                                compare_folds=compare_folds)

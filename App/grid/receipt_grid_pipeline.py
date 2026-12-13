@@ -50,6 +50,7 @@ def model(*, threads=UNET_CPU_THREADS, dynamic_block=None):
     options.add_session_config_entry("session.inter_op.allow_spinning","0")
     segmenter.session.session = ort.InferenceSession(path,sess_options=options,
                                                      providers=["CPUExecutionProvider"])
+    segmenter.parallel_tiles = threads >= 4
     return segmenter
 
 
@@ -72,8 +73,10 @@ def solve(image, detector, segmenter, *, begin=None, missing_table_fallback=None
             retry["initial_timings_ms"] = result["timings_ms"]
             result = retry
         result["timings_ms"]["retry"] = elapsed(started)
+    result.pop("_attempted_roi", None)
     start = time.perf_counter()
-    result["total_row"] = total_row(image, result)
+    if "total_row" not in result:
+        result["total_row"] = total_row(image, result)
     result["timings_ms"]["total_row"] = elapsed(start)
     result["timings_ms"]["internal_total"] = elapsed(begin)-result.get("comparison_only_ms",0)
     return result
@@ -138,6 +141,8 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
               and previous["reasons"] == ["weak_printed_support"]):
             attempts.insert(0, (roi, 512, 2.04, False))
     for region, size, aspect, enhance in attempts:
+        if size == 768 and region == previous.get("_attempted_roi"):
+            continue
         source = image
         if enhance:
             gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
@@ -160,7 +165,8 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
         points = np.asarray(candidate["cells"]).reshape(-1,2)
         if np.any(points.min(axis=0)<=3) or np.any(points.max(axis=0)>=np.array(image.shape[1::-1])-4):
             continue
-        if total_row(image,candidate)["state"] != "boxed_candidate":
+        candidate["total_row"] = total_row(image, candidate)
+        if candidate["total_row"]["state"] != "boxed_candidate":
             continue
         if size != 768:
             candidate["retry_method"] = "two_tiles_clahe" if enhance else "two_tiles"
@@ -170,6 +176,54 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
         candidate["route"] = ("fairscan_picodet" if previous["route"] == "fairscan_no_grid"
                               else previous["route"]) + "_retry"
         return candidate
+
+
+def _rail_risk(crop):
+    """Look for a clipped lower rail or uneven starts of interior separators."""
+    h, w = crop.shape[:2]
+    gray = cv2.cvtColor(cv2.resize(crop, (400, round(400*h/w))), cv2.COLOR_BGR2GRAY)
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                cv2.THRESH_BINARY_INV, 17, 6)
+    vertical = cv2.dilate(ink, np.ones((1, 3), np.uint8))
+    vertical = cv2.morphologyEx(vertical, cv2.MORPH_CLOSE, np.ones((3, 1), np.uint8))
+    vertical = cv2.morphologyEx(vertical, cv2.MORPH_OPEN, np.ones((42, 1), np.uint8))
+    height, width = gray.shape
+    starts = []
+    border_strokes = set()
+    for contour in cv2.findContours(vertical, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        x, y, dx, dy = cv2.boundingRect(contour)
+        if y == 0 and dy > .3*height:
+            if x == 0:
+                border_strokes.add("left")
+            if x+dx == width:
+                border_strokes.add("right")
+        if (x+dx >= width-1 and y > .3*height and dy > .3*height
+                and y+dy >= .95*height):
+            return "clipped"
+        if (.1*width < x < .8*width and dy > .75*height and y < .1*height):
+            starts.append(y)
+    # Strokes touching both upper corners can be background or paper edges.
+    if len(border_strokes) < 2 and len(starts) == 3 and max(starts)-min(starts) > .035*width:
+        return "uneven"
+    return None
+
+
+def _early_candidate(image, segmenter, roi, size, *, enhance=False):
+    source = image
+    if enhance:
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        gray = cv2.createCLAHE(2., (12, 12)).apply(gray)
+        source = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    result = fit_grid_roi(source, segmenter, roi, [], resolution=size,
+                          tile_aspect=2.04 if enhance else 1.45, align_ink=True)
+    if result["state"] != "candidate_supported" or result["row_count"] < 3:
+        return
+    pts = np.asarray(result["cells"]).reshape(-1, 2)
+    if np.any(pts.min(0) <= 3) or np.any(pts.max(0) >= np.array(image.shape[1::-1])-4):
+        return
+    result["total_row"] = total_row(image, result)
+    if result["total_row"]["state"] == "boxed_candidate":
+        return result
 
 
 def _solve_products(image, detector, segmenter, *, begin=None, missing_table_fallback=None,
@@ -202,6 +256,35 @@ def _solve_products(image, detector, segmenter, *, begin=None, missing_table_fal
     result["table_ratio"] = long/max(1,short)
     if result["table_ratio"] >= 2.65:
         result["receipt_length"] = "long_table"
+    if not edges and not (refine_folds or compare_folds):
+        l,t,r,b = roi
+        aspect = (b-t)/(r-l)
+        target = None
+        if aspect > 2.65 and getattr(detector, "fragmented", False):
+            pad = round((r-l)/6)
+            box = [max(0,l-pad),max(0,t-pad),min(image.shape[1],r+pad),min(image.shape[0],b+pad)]
+            if box[3]-box[1] <= 2.65*(box[2]-box[0]):
+                target = box
+        elif 2 <= aspect <= 2.65:
+            gray = cv2.cvtColor(cv2.resize(image[t:b,l:r], (160,224)), cv2.COLOR_BGR2GRAY)
+            if cv2.mean(cv2.subtract(cv2.blur(gray,(1,9)),gray))[0] < 14:
+                target = roi
+        if 2 <= aspect <= 2.65 and target is not None:
+            if _rail_risk(image[t:b,l:r]) == "clipped":
+                pad = round((r-l)/6)
+                target = [max(0,l-pad),max(0,t-pad),min(image.shape[1],r+pad),min(image.shape[0],b+pad)]
+        elif 1.25 < aspect < 2 and getattr(detector, "fragmented", False):
+            if _rail_risk(image[t:b,l:r]) == "uneven":
+                target = roi
+        if target is not None:
+            candidate = _early_candidate(image, segmenter, target, 768)
+            if candidate:
+                candidate.update(route="picodet", table_ratio=result["table_ratio"],
+                                 receipt_length=result["receipt_length"],
+                                 early_method="expanded" if target != roi else "resolution")
+                candidate["timings_ms"].update(picodet=detection_ms, internal_total=elapsed(begin))
+                return candidate
+            result["_attempted_roi"] = target
     fit_grid_roi(image,segmenter,roi,edges,result=result,refine_folds=refine_folds,
                  compare_folds=compare_folds)
     timings["internal_total"] = elapsed(begin)-result.get("comparison_only_ms",0)
@@ -262,8 +345,9 @@ def fit_grid_roi(image, segmenter, roi, edges, *, result=None, resolution=None, 
         return result
     rotation, shape, (rows,rails,_,endpoint_error) = fitted
     start = time.perf_counter()
-    rows,rails = refine(crop,rotation,shape,rows,rails)
-    rows = recover_rows(crop,rotation,shape,rows,rails)
+    gray = cv2.cvtColor(np.ascontiguousarray(np.rot90(crop, rotation)), cv2.COLOR_BGR2GRAY)
+    rows,rails = refine(gray,0,shape,rows,rails)
+    rows = recover_rows(gray,0,shape,rows,rails)
     if align_ink:
         rows = align_printed_rows(crop,rotation,shape,rows,rails)
     timings["pixel_refinement"] = elapsed(start)

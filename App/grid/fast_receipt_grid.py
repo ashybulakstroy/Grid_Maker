@@ -264,6 +264,7 @@ def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallba
     audit["attempt_ms"] = pipeline.elapsed(audit.pop("start"))
     audit.setdefault("screen_ms", audit["attempt_ms"])
     if result is None:
+        detected.fragmented = audit.get("fastest_decision") == "broken_rows"
         result = pipeline.solve(image, detected, segmenter, begin=begin,
                                 missing_table_fallback=missing_table_fallback,
                                 refine_folds=refine_folds, compare_folds=compare_folds)

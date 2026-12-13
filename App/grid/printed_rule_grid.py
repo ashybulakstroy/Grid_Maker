@@ -2,6 +2,7 @@
 
 This adapter consumes geometry only. It targets the four- and six-column layouts.
 """
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import cv2
@@ -37,8 +38,16 @@ def line_mask(model, image, size, tiles=False, tile_aspect=1.75):
     out_width = min(width, round(size*width/tile_height))
     y_scale = out_width/width
     result = np.empty((round(height*y_scale), out_width), np.uint8)
-    for i, start in enumerate(starts):
-        mask = model.infer(model.preprocess(image[start:start+tile_height]))
+    def infer_tile(start):
+        return model.infer(model.preprocess(image[start:start+tile_height]))
+
+    # Fixed input size for the whole call. Preserve tile order at the seams.
+    if getattr(model, "parallel_tiles", False):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            masks = list(pool.map(infer_tile, starts))
+    else:
+        masks = map(infer_tile, starts)
+    for i, (start, mask) in enumerate(zip(starts, masks)):
         lo, hi = round(cuts[i]*y_scale), round(cuts[i+1]*y_scale)
         y = (np.arange(lo,hi)+.5) / y_scale - start
         y = np.clip((y*mask.shape[0]/tile_height).astype(int), 0, mask.shape[0]-1)

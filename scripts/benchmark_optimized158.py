@@ -5,7 +5,9 @@ from batch_receipt_grid import ROOT,np,model,read_image,grid_runner,LongReceiptF
 reports=ROOT/'reports'
 import sys
 compact = '--compact' in sys.argv
-data=json.loads((reports/('optimized158.json' if compact else 'projects35_36.json')).read_text())
+early = '--early' in sys.argv
+rails = '--rails' in sys.argv
+data=json.loads((reports/('early158.json' if rails else 'compact158.json' if early else 'optimized158.json' if compact else 'projects35_36.json')).read_text())
 seg=model()
 fb=LongReceiptFallback(FairScanPaper())
 out=[]
@@ -24,6 +26,6 @@ with grid_runner() as (solve,det):
   diff=[k for k in ('cells','state','row_count','total_row','partial_grid','roi') if a.get(k)!=r.get(k)]
   if diff or a['ms']>450:print(a['id'],a['ms'],ms,diff,r['state'],r.get('retry_skipped'),flush=True)
   out.append(dict(id=a['id'],files=a['files'],projects=a['projects'],before=a['ms'],ms=ms,read=(u-t)*1000,diff=diff,**r))
-(reports/('compact158.json' if compact else 'optimized158.json')).write_text(json.dumps(out,default=str))
+(reports/('rails158.json' if rails else 'early158.json' if early else 'compact158.json' if compact else 'optimized158.json')).write_text(json.dumps(out,default=str))
 for k in ['before','ms']:
  print(k,np.percentile([r[k] for r in out],[50,95,100]),sum(r[k] for r in out))
