@@ -1,4 +1,5 @@
 """Upright four-column path. Fall back to the standard solver on uncertainty."""
+from concurrent.futures import ThreadPoolExecutor
 import time
 
 import cv2
@@ -86,16 +87,17 @@ def _strokes(ink):
 
 
 def _spans(mask):
-    # Same gap tolerance and aspect test as mask_rules, without curve fitting.
-    gap = max(5, round(mask.shape[1] * .04)) | 1
-    joined = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((1, gap), np.uint8))
-    contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return _lengths(grid.rule_contours(mask))
+
+
+def _lengths(contours):
     return [w - 1 for _, _, w, h in map(cv2.boundingRect, contours) if w >= 2*h]
 
 
-def _screen(crop, rail_bounds=None):
+def _screen(crop, rail_bounds=None, *, reuse=False):
     h, w = crop.shape[:2]
-    gray = cv2.resize(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY),
+    original = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(original,
                       (600, round(600*h/w)), interpolation=cv2.INTER_LINEAR)
     ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
                                 cv2.THRESH_BINARY_INV, 15, 5)
@@ -105,8 +107,9 @@ def _screen(crop, rail_bounds=None):
         left, right = rail_bounds
         ink[:, :max(0, round(left*600/w))] = 0
         ink[:, min(600, round(right*600/w)):] = 0
-    vertical = _strokes(ink.T.copy())
-    lengths = _spans(vertical)
+    vertical = _strokes(cv2.transpose(ink))
+    vc = grid.rule_contours(vertical)
+    lengths = _lengths(vc)
     longest = max(lengths, default=0)
     rails = [x for x in lengths if x >= .71*longest]
     if longest < .70 * len(gray) or len(rails) != 5:
@@ -116,13 +119,16 @@ def _screen(crop, rail_bounds=None):
     if longest - min(rails) > .16 * gray.shape[1]:
         return None, "uneven_columns"
     horizontal = _strokes(ink)
-    horizontal[vertical.T != 0] = 0
-    spans = [x for x in _spans(horizontal) if x >= .18 * gray.shape[1]]
+    cv2.subtract(horizontal, cv2.transpose(vertical), dst=horizontal)
+    hc = grid.rule_contours(horizontal)
+    spans = [x for x in _lengths(hc) if x >= .18 * gray.shape[1]]
     complete = sum(x >= .60 * gray.shape[1] for x in spans)
     # Allow the total box plus one split horizontal separator.
     fragments = sum(x < .75 * gray.shape[1] for x in spans)
     if complete < 3 or complete * 2 < len(spans) or fragments > 3:
         return None, "broken_rows"
+    if reuse:
+        return (horizontal, vertical, hc, vc, original), "eligible"
     return (horizontal, vertical), "eligible"
 
 
@@ -136,14 +142,14 @@ def _candidate(image, tables, audit, *, rail_bounds=None):
         audit["decision"] = "shape_or_edge"
         return
     crop = image[y:v, x:u]
-    masks, audit["decision"] = _screen(crop, rail_bounds)
+    masks, audit["decision"] = _screen(crop, rail_bounds, reuse=True)
     if masks is None:
         return
     audit["screen_ms"] = pipeline.elapsed(audit["start"])
-    horizontal, vertical = masks
+    horizontal, vertical, hc, vc, original = masks
     shape = horizontal.shape
-    rows = grid.mask_rules(horizontal != 0, 0)
-    rails = grid.mask_rules(vertical.T != 0, 1)
+    rows = grid.rules_from_contours(horizontal, 0, hc)
+    rails = grid.rules_from_contours(vertical, 1, vc)
     fit = grid.select_rules(rows, rails, shape, set())
     if not fit or len(fit[1]) != 5:
         audit["decision"] = "profile_failed"
@@ -156,8 +162,8 @@ def _candidate(image, tables, audit, *, rail_bounds=None):
     timings = result["timings_ms"]
     timings["trace"] = pipeline.elapsed(audit["start"]) - audit["screen_ms"]
     start = time.perf_counter()
-    rows, rails = grid.refine(crop, 0, shape, rows, rails)
-    rows = grid.recover_rows(crop, 0, shape, rows, rails)
+    rows, rails = grid.refine(original, 0, shape, rows, rails)
+    rows = grid.recover_rows(original, 0, shape, rows, rails)
     timings["pixel_refinement"] = pipeline.elapsed(start)
     pipeline._finalize_grid(result, rows, rails, shape, roi, 0, error, [])
     if result["state"] != "candidate_supported":
@@ -173,27 +179,51 @@ def _candidate(image, tables, audit, *, rail_bounds=None):
     return result
 
 
+def _timed_detection(detector, image):
+    start = time.perf_counter()
+    detected = _Detected(detector, image)
+    return detected, pipeline.elapsed(start)
+
+
 def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallback=None,
+                 overlap_long=True,
                  refine_folds=False, compare_folds=False):
     begin = time.perf_counter() if begin is None else begin
     start = time.perf_counter()
     audit = {"start": start, "decision": "fold_mode"}
     result = None
     detection_ms = 0.0
+    pool = pending = None
+
+    def prefetch():
+        # One full-frame detection at most. Geometry retains priority.
+        nonlocal pool, pending
+        if pending is None:
+            pool = ThreadPoolExecutor(max_workers=1)
+            pending = pool.submit(_timed_detection, detector, image)
+
     if not (refine_folds or compare_folds) and getattr(detector, "fastest", None) is not None:
         try:
-            result, audit["fastest_decision"] = detector.fastest.solve(image)
+            fast = detector.fastest
+            if (overlap_long and getattr(detector, "backend", "cpu") != "cpu"
+                    and hasattr(fast, "solve_with_prefetch")):
+                result, audit["fastest_decision"] = fast.solve_with_prefetch(image, prefetch)
+            else:
+                result, audit["fastest_decision"] = fast.solve(image)
         except Exception as exc:
             detector.fastest_error = str(exc)
             detector.fastest = None
-        audit["fastest_ms"] = pipeline.elapsed(start)
+        finally:
+            audit["fastest_ms"] = pipeline.elapsed(start)
+            if pool is not None:
+                pool.shutdown(wait=True)
+                audit["picodet_overlapped"] = True
         if result is not None:
             audit["decision"] = "fastest_grid"
             result["timings_ms"]["fastest_grid"] = audit["fastest_ms"]
     if result is None:
-        detect_start = time.perf_counter()
-        detected = _Detected(detector, image)
-        detection_ms = pipeline.elapsed(detect_start)
+        detected, detection_ms = (pending.result() if pending is not None
+                                  else _timed_detection(detector, image))
         if not (refine_folds or compare_folds):
             result = _candidate(image, detected.tables, audit)
     if getattr(detector, "fastest_error", None):

@@ -67,10 +67,18 @@ def _block_centers(cols, rows, width):
 
 def mask_rules(mask, axis):
     direction = np.ascontiguousarray(mask if axis == 0 else mask.T, dtype=np.uint8)
-    height, width = direction.shape
-    max_gap = max(5, round(width * .040)) | 1
-    closed = cv2.morphologyEx(direction, cv2.MORPH_CLOSE, np.ones((1, max_gap), np.uint8))
-    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    return rules_from_contours(direction, axis, rule_contours(direction))
+
+
+def rule_contours(direction):
+    """Find joined strokes in an oriented, single-channel uint8 mask."""
+    gap = max(5, round(direction.shape[1] * .04)) | 1
+    closed = cv2.morphologyEx(direction, cv2.MORPH_CLOSE, np.ones((1, gap), np.uint8))
+    return cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+
+
+def rules_from_contours(direction, axis, contours):
+    width = direction.shape[1]
     rules = []
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
@@ -78,7 +86,7 @@ def mask_rules(mask, axis):
             continue
         ink = np.zeros((h, w), np.uint8)
         cv2.drawContours(ink, [contour - [x, y]], -1, 1, cv2.FILLED)
-        ink &= direction[y:y+h, x:x+w]
+        cv2.bitwise_and(ink, direction[y:y+h, x:x+w], dst=ink)
         rows, cols = ink.nonzero()
         sx, sy = _block_centers(cols, rows, w)
         if len(sx) < 5:
@@ -260,7 +268,8 @@ def refine_rule(gray, rule, scale, start, stop, crossings):
 
 
 def refine(image, rotation, shape, rows, rails):
-    gray = cv2.cvtColor(np.ascontiguousarray(np.rot90(image, rotation)), cv2.COLOR_BGR2GRAY)
+    gray = image if rotation == 0 and image.ndim == 2 else cv2.cvtColor(
+        np.ascontiguousarray(np.rot90(image, rotation)), cv2.COLOR_BGR2GRAY)
     scale = (gray.shape[1]/shape[1], gray.shape[0]/shape[0])
     middle_y = (rows[0].at(shape[1]/2)+rows[-1].at(shape[1]/2))/2
     new_rows = []
@@ -321,7 +330,8 @@ def align_printed_rows(image, rotation, shape, rows, rails):
 
 def recover_rows(image, rotation, shape, rows, rails):
     """Look between consecutive rows for a narrow ridge spanning the columns."""
-    gray = cv2.cvtColor(np.ascontiguousarray(np.rot90(image, rotation)), cv2.COLOR_BGR2GRAY)
+    gray = image if rotation == 0 and image.ndim == 2 else cv2.cvtColor(
+        np.ascontiguousarray(np.rot90(image, rotation)), cv2.COLOR_BGR2GRAY)
     sx, sy = gray.shape[1]/shape[1], gray.shape[0]/shape[0]
     center = shape[1]/2
     recovered = []
@@ -355,6 +365,8 @@ def recover_rows(image, rotation, shape, rows, rails):
             if min(i,n-1-i) < 8 or any(abs(i-other)<8 for other in peaks):
                 continue
             peaks.append(i)
+        if not peaks:
+            continue
         knots = np.unique(np.r_[upper.knots,lower.knots])
         for i in sorted(peaks):
             f = fraction[i]

@@ -20,6 +20,9 @@ class FastestGrid:
         )
 
     def solve(self, image):
+        return self.solve_with_prefetch(image, None)
+
+    def solve_with_prefetch(self, image, prefetch):
         h, w = image.shape[:2]
         small = cv2.resize(image, (160, 224), interpolation=cv2.INTER_LINEAR)
         x = np.ascontiguousarray(small.transpose(2, 0, 1)[None], dtype=np.float32) / 255
@@ -30,7 +33,7 @@ class FastestGrid:
             or np.any((coords < 0) | (coords > 1))
         ):
             return None, "invalid_bounds"
-        return improved(image, coords * [w, h, w, h])
+        return improved(image, coords * [w, h, w, h], prefetch=prefetch)
 
 
 def rails(im, box, *, expanded=False):
@@ -51,7 +54,7 @@ def rails(im, box, *, expanded=False):
         gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 15, 5
     )
     mask = cv2.morphologyEx(
-        _strokes(ink.T.copy()).T, cv2.MORPH_CLOSE, np.ones((17, 1), np.uint8)
+        cv2.transpose(_strokes(cv2.transpose(ink))), cv2.MORPH_CLOSE, np.ones((17, 1), np.uint8)
     )
     lines = []
     for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
@@ -97,8 +100,9 @@ def repair(im, e, fragmented):
         return
     crop = im[y:v, x:u]
     width = 440 if (v - y) < 0.45 * (u - x) else 600
+    original = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     gray = cv2.resize(
-        cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY),
+        original,
         (width, round(width * (v - y) / (u - x))),
     )
     ink = cv2.adaptiveThreshold(
@@ -134,8 +138,8 @@ def repair(im, e, fragmented):
     rows, rails, center, error = fit
     for rule in rows + rails:
         rule.source = rule.source.replace("unet_mask", "morphology")
-    rows, rails = grid.refine(crop, 0, shape, rows, rails)
-    rows = grid.recover_rows(crop, 0, shape, rows, rails)
+    rows, rails = grid.refine(original, 0, shape, rows, rails)
+    rows = grid.recover_rows(original, 0, shape, rows, rails)
     gaps = np.diff([r.at(center) for r in rows])
     # A tall item may contain wrapped text. Require extra evidence before
     # accepting a gap that might be two merged products.
@@ -158,7 +162,7 @@ def repair(im, e, fragmented):
         return result
 
 
-def improved(im, box):
+def improved(im, box, *, prefetch=None):
     e = rails(im, box)
     if e is None:
         e = rails(im, box, expanded=True)
@@ -180,7 +184,10 @@ def improved(im, box):
         if max(abs(limits - e[[1, 3]])) > 0.55 * pitch:
             return None, "end_rows"
     if not result:
-        result = repair(im, e, audit["decision"] == "broken_rows")
+        fragmented = audit["decision"] == "broken_rows"
+        if prefetch and fragmented and e[3] - e[1] > 1.75 * w:
+            prefetch()
+        result = repair(im, e, fragmented)
         if result:
             return result, "repair"
     return result, audit["decision"]
