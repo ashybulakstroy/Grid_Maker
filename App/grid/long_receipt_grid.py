@@ -123,10 +123,19 @@ class LongReceiptFallback:
         self.resolution = resolution
         self.tile_aspect = tile_aspect
 
-    def __call__(self, image, segmenter, *, refine_folds=False, compare_folds=False):
+    def locate_timed(self, image):
         start = time.perf_counter()
         paper = self.paper_model.locate(image)
-        paper_ms = elapsed(start)
+        return paper, elapsed(start)
+
+    def with_paper(self, original, measurement):
+        def cached(image, segmenter, **kwargs):
+            return self(image, segmenter, measurement=measurement if image is original else None, **kwargs)
+        return cached
+
+    def __call__(self, image, segmenter, *, refine_folds=False, compare_folds=False,
+                 measurement=None):
+        paper, paper_ms = measurement if measurement is not None else self.locate_timed(image)
         kind = "unknown" if paper is None or not paper["usable"] else (
             "long" if paper["ratio"]>=LONG_RATIO else "regular"
         )
@@ -158,7 +167,16 @@ class LongReceiptFallback:
         return result
 
 
+def _positive_threads(value):
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("Expected at least one U-Net thread")
+    return count
+
+
 def add_grid_options(parser):
+    parser.add_argument("--unet-threads", type=_positive_threads, default=4,
+                        help="CPU threads for U-Net (default 4, latency benchmark 12)")
     parser.add_argument("--fastest", action=argparse.BooleanOptionalAction, default=True,
                         help="Try FastestDet before PicoDet when fast-grid is enabled")
     parser.add_argument("--early-exit", action="store_true",
@@ -195,7 +213,7 @@ def main():
 
 def run_photo(parser, args, solver, detector):
     paper_model = FairScanPaper()
-    segmenter = model()
+    segmenter = model(threads=args.unet_threads)
     segmenter.early_exit = args.early_exit and args.fast_grid
     blank = np.full((256,192,3),255,np.uint8)
     paper_model.locate(blank)

@@ -177,7 +177,7 @@ def main():
 def run_batch(args, cases, load_start, solver, detector):
     base = args.base
     paper_model = FairScanPaper()
-    segmenter = model()
+    segmenter = model(threads=args.unet_threads)
     segmenter.early_exit = args.early_exit and args.fast_grid
     blank = np.full((256, 192, 3), 255, np.uint8)
     paper_model.locate(blank)

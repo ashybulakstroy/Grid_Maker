@@ -1,5 +1,6 @@
 """FastestDet receipt boundaries followed by validated four-column geometry."""
 
+from concurrent.futures import ThreadPoolExecutor
 import time
 import numpy as np
 import cv2
@@ -182,6 +183,8 @@ def _direct_long_grid(image, bounds, segmenter):
 def improved(im, box, *, prefetch=None, segmenter=None):
     e = rails(im, box)
     if e is None:
+        if prefetch and box[3]-box[1] > 2.3*(box[2]-box[0]):
+            prefetch(paper=True)
         e = rails(im, box, expanded=True)
     if e is None:
         return None, "no_rails"
@@ -202,14 +205,18 @@ def improved(im, box, *, prefetch=None, segmenter=None):
             return None, "end_rows"
     if not result:
         fragmented = audit["decision"] == "broken_rows"
-        if fragmented and e[3] - e[1] > 1.75 * w:
-            if segmenter is not None:
+        if fragmented and prefetch:
+            prefetch()
+        if fragmented and segmenter is not None and e[3] - e[1] > 1.75 * w:
+            # Geometry uses only the read-only image, independent of the U-Net session.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                backup = pool.submit(repair, im, e, fragmented)
                 direct = _direct_long_grid(im, e, segmenter)
                 if direct is not None:
                     return direct, "direct_unet"
-            if prefetch:
-                prefetch()
-        result = repair(im, e, fragmented)
+                result = backup.result()
+        else:
+            result = repair(im, e, fragmented)
         if result:
             return result, "repair"
     return result, audit["decision"]

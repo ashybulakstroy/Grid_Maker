@@ -220,14 +220,16 @@ def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallba
     audit = {"start": start, "decision": "fold_mode"}
     result = None
     detection_ms = 0.0
-    pool = pending = None
+    pool = pending = paper_job = None
 
-    def prefetch():
+    def prefetch(*, paper=False):
         # One full-frame detection at most. Geometry retains priority.
-        nonlocal pool, pending
+        nonlocal pool, pending, paper_job
         if pending is None:
-            pool = ThreadPoolExecutor(max_workers=1)
+            pool = ThreadPoolExecutor(max_workers=2 if paper else 1)
             pending = pool.submit(_timed_detection, detector, image)
+            if paper and hasattr(missing_table_fallback, "with_paper"):
+                paper_job = pool.submit(missing_table_fallback.locate_timed, image)
 
     if not (refine_folds or compare_folds) and getattr(detector, "fastest", None) is not None:
         try:
@@ -265,6 +267,9 @@ def solve_routed(image, detector, segmenter, *, begin=None, missing_table_fallba
     audit.setdefault("screen_ms", audit["attempt_ms"])
     if result is None:
         detected.fragmented = audit.get("fastest_decision") == "broken_rows"
+        if paper_job is not None and not detected.tables:
+            missing_table_fallback = missing_table_fallback.with_paper(image, paper_job.result())
+            audit["fairscan_overlapped"] = True
         result = pipeline.solve(image, detected, segmenter, begin=begin,
                                 missing_table_fallback=missing_table_fallback,
                                 refine_folds=refine_folds, compare_folds=compare_folds)

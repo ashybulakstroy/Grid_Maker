@@ -40,6 +40,8 @@ def model(*, threads=UNET_CPU_THREADS, dynamic_block=None):
                          "intra_op_num_threads":threads,"inter_op_num_threads":1})
     options = ort.SessionOptions()
     options.intra_op_num_threads = threads
+    if dynamic_block is None and threads == 4:
+        dynamic_block = 2
     if dynamic_block is not None:
         options.add_session_config_entry("session.dynamic_block_base", str(dynamic_block))
     options.inter_op_num_threads = 1
@@ -74,6 +76,7 @@ def solve(image, detector, segmenter, *, begin=None, missing_table_fallback=None
             result = retry
         result["timings_ms"]["retry"] = elapsed(started)
     result.pop("_attempted_roi", None)
+    result.pop("_attempted_compact", None)
     start = time.perf_counter()
     if "total_row" not in result:
         result["total_row"] = total_row(image, result)
@@ -137,9 +140,14 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
         if (previous.get("route") == "fairscan_tiled"
                 and previous["reasons"] == ["grid_profile_missing"]):
             attempts.insert(0, (roi, 640, 2.04, True))
-        elif (previous.get("route") == "picodet"
+        elif (not previous.get("_attempted_compact") and previous.get("route") == "picodet"
               and previous["reasons"] == ["weak_printed_support"]):
             attempts.insert(0, (roi, 512, 2.04, False))
+    if (not refine_folds and previous["reasons"] == ["roi_ambiguous"]
+            and min(r-l,b-t) >= .85*max(r-l,b-t)):
+        # The nested detections agree on the outer box. Try a smaller
+        # single pass before the original two full-resolution attempts.
+        attempts.insert(0, (roi, 608, 1.45, False))
     for region, size, aspect, enhance in attempts:
         if size == 768 and region == previous.get("_attempted_roi"):
             continue
@@ -168,7 +176,9 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
         candidate["total_row"] = total_row(image, candidate)
         if candidate["total_row"]["state"] != "boxed_candidate":
             continue
-        if size != 768:
+        if size == 608:
+            candidate["retry_method"] = "nested_single"
+        elif size != 768:
             candidate["retry_method"] = "two_tiles_clahe" if enhance else "two_tiles"
         for key in ("paper","receipt_length","table_ratio"):
             if key in previous:
@@ -215,7 +225,7 @@ def _early_candidate(image, segmenter, roi, size, *, enhance=False):
         gray = cv2.createCLAHE(2., (12, 12)).apply(gray)
         source = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
     result = fit_grid_roi(source, segmenter, roi, [], resolution=size,
-                          tile_aspect=2.04 if enhance else 1.45, align_ink=True)
+                          tile_aspect=2.04 if enhance or size == 512 else 1.45, align_ink=True)
     if result["state"] != "candidate_supported" or result["row_count"] < 3:
         return
     pts = np.asarray(result["cells"]).reshape(-1, 2)
@@ -276,15 +286,26 @@ def _solve_products(image, detector, segmenter, *, begin=None, missing_table_fal
         elif 1.25 < aspect < 2 and getattr(detector, "fragmented", False):
             if _rail_risk(image[t:b,l:r]) == "uneven":
                 target = roi
+        if (target is None and 2.65 < aspect <= 2.04*1.70
+                and getattr(segmenter, "compact_retry", True)):
+            compact = _early_candidate(image, segmenter, roi, 512)
+            if compact:
+                compact.update(route="picodet", table_ratio=result["table_ratio"],
+                               receipt_length=result["receipt_length"], early_method="two_tiles")
+                compact["timings_ms"].update(picodet=detection_ms, internal_total=elapsed(begin))
+                return compact
+            result["_attempted_compact"] = True
         if target is not None:
-            candidate = _early_candidate(image, segmenter, target, 768)
+            size = 688 if aspect < 1.45 else 768
+            candidate = _early_candidate(image, segmenter, target, size)
             if candidate:
                 candidate.update(route="picodet", table_ratio=result["table_ratio"],
                                  receipt_length=result["receipt_length"],
                                  early_method="expanded" if target != roi else "resolution")
                 candidate["timings_ms"].update(picodet=detection_ms, internal_total=elapsed(begin))
                 return candidate
-            result["_attempted_roi"] = target
+            if size == 768:
+                result["_attempted_roi"] = target
     fit_grid_roi(image,segmenter,roi,edges,result=result,refine_folds=refine_folds,
                  compare_folds=compare_folds)
     timings["internal_total"] = elapsed(begin)-result.get("comparison_only_ms",0)
