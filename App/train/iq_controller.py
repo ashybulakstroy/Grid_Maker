@@ -5,6 +5,7 @@ from pathlib import Path
 from .iq_data_analysis import analyze
 from .iq_model_comparison import compare
 from .iq_html_report import render, progress, ACTIONS
+from .iq_health import analyze_health
 
 
 def decide(data, min_new=10, min_hard=3, previous=None, comparison=None):
@@ -33,7 +34,10 @@ def main():
     p.add_argument('--min-new',type=int,default=10); p.add_argument('--min-hard',type=int,default=3)
     p.add_argument('--candidate',type=Path); p.add_argument('--test-manifest',type=Path)
     p.add_argument('--report',type=Path,default=ROOT/'reports/fastest_training/iq_report.json')
+    p.add_argument('--health-min-observations',type=int,default=30)
+    p.add_argument('--health-min-success',type=float,default=.95)
     a=p.parse_args()
+    if a.health_min_observations<1 or not 0<a.health_min_success<=1: p.error('invalid health thresholds')
     if not a.dataset.is_dir() or min(a.min_new,a.min_hard)<1: p.error('invalid dataset or thresholds')
     if bool(a.candidate)!=bool(a.test_manifest): p.error('candidate and test manifest required together')
     data=analyze(a.dataset)
@@ -48,6 +52,7 @@ def main():
     result=compare(ROOT/'models/fastest_grid.onnx',a.candidate,a.test_manifest) if a.candidate else None
     code,reason=decide(data,a.min_new,a.min_hard,previous,result)
     report=dict(decision=code,reason=reason,data=data,comparison=result,thresholds=dict(min_new=a.min_new,min_hard=a.min_hard))
+    report['health']=analyze_health(a.dataset,a.health_min_observations,a.health_min_success)
     report['progress']=progress(data, previous, a.min_new, a.min_hard)
     report['baseline']=str(baseline) if previous is not None else None
     report['action']=ACTIONS[code]
