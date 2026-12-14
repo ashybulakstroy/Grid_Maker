@@ -8,6 +8,7 @@ from .iq_html_report import render, progress, ACTIONS
 from .iq_health import analyze_health
 from .iq_adaptive import analyze_adaptive
 from .iq_metrics import collect
+from .iq_advisor import advise
 
 
 def decide(data, min_new=10, min_hard=3, previous=None, comparison=None):
@@ -63,6 +64,7 @@ def main():
     report['progress']=progress(data, previous, a.min_new, a.min_hard)
     report['baseline']=str(baseline) if previous is not None else None
     report['action']=ACTIONS[code]
+    report['advisor']=advise(report, ROOT)
     a.report.parent.mkdir(parents=True,exist_ok=True)
     tmp=a.report.with_suffix(a.report.suffix+'.tmp'); tmp.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8'); tmp.replace(a.report)
     html=a.report.with_suffix('.html')
