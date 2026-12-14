@@ -9,7 +9,7 @@ import numpy as np
 import onnxruntime as ort
 from wired_table_rec.table_structure_unet import TSRUnet
 
-from printed_fold_repair import repair_fold
+from printed_fold_repair import repair_fold, selective_fold
 from printed_total import total_row
 from printed_rule_grid import (
     align_printed_rows, line_mask, map_cells, polygon_grid, recover_rows, refine, refine_name_separator, trace,
@@ -395,6 +395,12 @@ def fit_grid_roi(image, segmenter, roi, edges, *, result=None, resolution=None, 
         timings["fold_refinement"] = elapsed(start)
         if audit:
             result["fold_repair"] = audit
+    else:
+        start = time.perf_counter()
+        rows, audit = selective_fold(gray, shape, rows, rails)
+        timings["fold_refinement"] = elapsed(start)
+        if audit:
+            result["fold_repair"] = audit
     _finalize_grid(result,rows,rails,shape,roi,rotation,endpoint_error,edges)
     if rows is not original_rows and not result["cells"]:
         # The candidate must preserve the original table topology.
@@ -423,6 +429,23 @@ def _undo_roi_rotation(result, x0, y0, width, roi, edges):
     if "rotation_ccw" in result:
         result["rotation_ccw"] = (90+result["rotation_ccw"]) % 360
     result.update(roi=roi,frame_edges=edges)
+
+
+def finalize_geometry(result, gray, rows, rails, shape, roi, error, edges):
+    """Share selective repair across plain and reconstructed FastestDet grids."""
+    start = time.perf_counter()
+    adjusted, audit = selective_fold(gray, shape, rows, rails)
+    timings = result["timings_ms"]
+    timings["fold_refinement"] = elapsed(start)
+    if audit:
+        result["fold_repair"] = audit
+    _finalize_grid(result, adjusted, rails, shape, roi, 0, error, edges)
+    if adjusted is not rows and result["state"] == "not_confident":
+        result.update(cells=[], rules=[], reasons=[], state="not_confident")
+        audit.update(reverted=True, snapped={})
+        previous = timings["polygon_and_checks"]
+        _finalize_grid(result, rows, rails, shape, roi, 0, error, edges)
+        timings["polygon_and_checks"] += previous
 
 
 def _finalize_grid(result, rows, rails, shape, roi, rotation, endpoint_error, edges):

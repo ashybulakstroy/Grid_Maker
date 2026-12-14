@@ -107,6 +107,38 @@ def _ordered(rule, index, rows, rails, sy):
             and (index+1>=len(rows) or np.all(rows[index+1].at(xs)-ys>=5/sy)))
 
 
+def selective_fold(gray, shape, rows, rails):
+    """Only retrace weak, bent horizontal lines. Never move a vertical rail."""
+    sy = gray.shape[0] / shape[0]
+    sx = gray.shape[1] / shape[1]
+    candidates = []
+    for i, row in enumerate(rows):
+        if row.support >= .78 and "bridged" not in row.source:
+            continue
+        x = np.linspace(row.start, row.stop, 25)
+        y = row.at(x)
+        # Subtract perspective tilt. A straight but slanted row needs no repair.
+        bend = float(np.ptp(y - np.linspace(y[0], y[-1], len(y)))) * sy
+        if bend >= max(5, .007 * (row.stop-row.start) * sx):
+            candidates.append(i)
+    if not candidates:
+        return rows, {}
+    updated = list(rows)
+    audit = {"mode":"selective", "attempted":candidates[:4], "snapped":{}}
+    peak = 0.
+    for i in audit["attempted"]:
+        found = _trace_ridge(gray, rows[i], rails, (sx,sy))
+        if found is not None and _ordered(found[0],i,updated,rails,sy):
+            updated[i], audit["snapped"][str(i)] = found
+            xs = found[0].knots
+            peak = max(peak, float(np.max(np.abs(found[0].at(xs)-rows[i].at(xs))))*sy)
+    # Do not resample OCR crops for a grid with only single-pixel jitter.
+    if audit["snapped"] and peak < 1.5:
+        audit.update(snapped={}, skipped="minor_shift")
+        return rows, audit
+    return (updated if audit["snapped"] else rows), audit
+
+
 def repair_fold(image, rotation, shape, rows, rails, *, allow_header=True):
     """Only inspect pixels when the existing fit reports a gap or missing top."""
     if len(rows)<3 or len(rails)<5:

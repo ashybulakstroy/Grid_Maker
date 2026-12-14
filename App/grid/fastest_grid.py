@@ -34,10 +34,11 @@ class FastestGrid:
             or np.any((coords < 0) | (coords > 1))
         ):
             return None, "invalid_bounds"
-        return improved(image, coords * [w, h, w, h], prefetch=prefetch, segmenter=segmenter)
+        return improved(image, coords * [w, h, w, h], prefetch=prefetch, segmenter=segmenter,
+                        template_lookup=getattr(self,'template_lookup',None))
 
 
-def rails(im, box, *, expanded=False):
+def rails(im, box, *, expanded=False, angles=None):
     x, y, u, v = box
     width = u - x
     if width < 60 or not 0.18 < (v - y) / width < 4.6:
@@ -58,11 +59,14 @@ def rails(im, box, *, expanded=False):
         cv2.transpose(_strokes(cv2.transpose(ink))), cv2.MORPH_CLOSE, np.ones((17, 1), np.uint8)
     )
     lines = []
+    contours = {}
     for c in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         a, b, w, h = cv2.boundingRect(c)
         if h < 0.48 * (v - y) * scale or w > 0.28 * h:
             continue
         lines.append(np.array([a, b, a + w, b + h]) / scale + [l, t, l, t])
+        if angles is not None:
+            contours[tuple(lines[-1])] = c
     # Match the four-column layout, excluding nearby paper edges.
     from itertools import combinations
 
@@ -89,7 +93,52 @@ def rails(im, box, *, expanded=False):
         return
     if lines[-1, 2] - lines[0, 0] < 0.68 * width:
         return
+    if angles is not None:
+        for line in lines:
+            dx,dy,_,_ = cv2.fitLine(contours[tuple(line)], cv2.DIST_L2,0,.01,.01).ravel()
+            if abs(dy) > .95:
+                angles.append(float(np.degrees(np.arctan(-dx/dy))))
     return np.array([min(lines[:, 0]), top, max(lines[:, 2]), bottom])
+
+
+def _wrapped_product(image, cells):
+    """Require multiple text lines but one centred entry in each numeric cell."""
+    for column, cell in enumerate(cells):
+        corners = np.float32(cell)[[0, 8, 16, 24]]
+        width = np.linalg.norm(corners[1]-corners[0])
+        height = np.linalg.norm(corners[3]-corners[0])
+        if min(width, height) < 30:
+            return False
+        h = min(160, round(float(height)))
+        w = min(480, round(float(width*h/height)))
+        if w < 24:
+            return False
+        transform = cv2.getPerspectiveTransform(
+            corners, np.float32([[0,0],[w,0],[w,h],[0,h]]))
+        patch = cv2.warpPerspective(image, transform, (w,h))
+        dx, dy = round(.09*w), round(.08*h)
+        gray = cv2.cvtColor(patch[dy:-dy, dx:-dx], cv2.COLOR_BGR2GRAY)
+        ink = cv2.adaptiveThreshold(gray,255,cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                    cv2.THRESH_BINARY_INV,19,12)
+        density = (ink > 0).mean(axis=1)
+        # A horizontal divider across a numeric cell suggests a missed rule.
+        if column != 1 and density.max() > .60:
+            return False
+        active = (density > .045).astype(np.uint8)
+        active = cv2.morphologyEx(active[:,None], cv2.MORPH_CLOSE,
+                                  np.ones((3,1),np.uint8)).ravel()
+        edges = np.flatnonzero(np.diff(np.r_[0,active,0])).reshape(-1,2)
+        bands = [(a/len(active), b/len(active)) for a,b in edges if b-a >= 2]
+        if column == 1:
+            if len(bands) < 3 or bands[0][0] > .3 or bands[-1][1] < .7:
+                return False
+        elif len(bands) != 1:
+            return False
+        else:
+            a,b = bands[0]
+            if not (.07 <= b-a <= .35 and .40 <= (a+b)/2 <= .60):
+                return False
+    return True
 
 
 def repair(im, e, fragmented):
@@ -145,12 +194,18 @@ def repair(im, e, fragmented):
     gaps = np.diff([r.at(center) for r in rows])
     # A tall item may contain wrapped text. Require extra evidence before
     # accepting a gap that might be two merged products.
+    wrapped = None
     if len(gaps) > 4 and gaps.max() > 1.75 * np.median(gaps):
-        if fragmented or gaps.max() > 2.4 * np.median(gaps):
+        if gaps.max() > 2.4 * np.median(gaps):
             return
+        if fragmented:
+            tall = np.flatnonzero(gaps > 1.75 * np.median(gaps))
+            if len(tall) != 1 or not 0 < tall[0] < len(gaps)-1:
+                return
+            wrapped = int(tall[0])
     result = pipeline.blank_result()
     result.update(roi=roi, route="geometry", receipt_length="unknown")
-    pipeline._finalize_grid(result, rows, rails, shape, roi, 0, error, edges)
+    pipeline.finalize_geometry(result, original, rows, rails, shape, roi, error, edges)
     if result["state"] != "candidate_supported":
         return
     if fragmented and result["min_row_support"] < 0.50:
@@ -161,6 +216,14 @@ def repair(im, e, fragmented):
         return
     result["total_row"] = pipeline.total_row(im, result)
     if result["total_row"]["state"] == "boxed_candidate":
+        if wrapped is not None:
+            if result["min_column_support"] < .65:
+                return
+            started = time.perf_counter()
+            cells = np.asarray(result["cells"]).reshape(len(gaps),4,32,2)
+            if not _wrapped_product(im, cells[wrapped]):
+                return
+            result["timings_ms"]["wrapped_product"] = pipeline.elapsed(started)
         return result
 
 
@@ -181,19 +244,127 @@ def _direct_long_grid(image, bounds, segmenter):
         return result
 
 
-def improved(im, box, *, prefetch=None, segmenter=None):
-    e = rails(im, box)
+def _tilted_short(im, bounds, angles):
+    """Deskew a failed short grid only when four independent rails agree."""
+    if len(angles) < 4:
+        return
+    angle = float(np.median(angles))
+    if not 2.5 <= abs(angle) <= 12 or sum(abs(a-angle)<1.8 for a in angles)<4:
+        return
+    h,w = im.shape[:2]
+    x,y,u,v = bounds
+    pad = int(.20*(u-x))
+    l,t = max(0,int(x)-pad),max(0,int(y)-pad)
+    crop = im[t:int(v)+pad,l:int(u)+pad]
+    center = ((x+u)/2-l,(y+v)/2-t)
+    matrix = cv2.getRotationMatrix2D(center,angle,1)
+    flat = cv2.warpAffine(crop,matrix,crop.shape[1::-1],borderMode=cv2.BORDER_REPLICATE)
+    box = rails(flat,bounds-[l,t,l,t])
+    if box is None:
+        return
+    result = repair(flat,box,False)
+    if not result or result['min_row_support'] < .5:
+        return
+    inverse = cv2.invertAffineTransform(matrix)
+    inverse[:,2] += [l,t]
+    def restore(points):
+        return np.asarray(points) @ inverse[:,:2].T + inverse[:,2]
+    cells = restore(result['cells'])
+    amount = restore(result['total_row']['amount'])
+    pts = np.vstack((cells.reshape(-1,2),amount))
+    if np.any(pts<0) or np.any(pts>[w-1,h-1]):
+        return
+    result['cells'] = cells.tolist()
+    result['total_row']['amount'] = amount.tolist()
+    if result['total_row'].get('label_region'):
+        result['total_row']['label_region'] = np.clip(restore(result['total_row']['label_region']),0,[w-1,h-1]).tolist()
+    for rule in result['rules']:
+        rule['polyline'] = np.clip(restore(rule['polyline']),0,[w-1,h-1]).tolist()
+    result['roi'] = np.r_[pts.min(0),np.ceil(pts.max(0))+1].astype(int).tolist()
+    result['deskew_degrees'] = angle
+    return result
+
+
+def _short_grid(im, box, segmenter, reason):
+    """Use the existing detector box for compact grids before invoking PicoDet."""
+    if segmenter is None or reason not in ("no_rails","broken_rows","shape_or_edge"):
+        return
+    x,y,u,v = box
+    width = u-x
+    if width < 180 or not .22*width < v-y < .46*width:
+        return
+    h,w = im.shape[:2]
+    pad = int((.065 if reason=="shape_or_edge" else .075)*width)
+    roi = [max(0,int(x-pad)),max(0,int(y-pad)),min(w,int(u+pad)),min(h,int(v+pad))]
+    edges = [side for side,limit in (("left",x),("right",w-u)) if limit<=4]
+    if reason=="no_rails" and not edges and min(x,w-u)<=pad:
+        # Padding can reach both sides. Look for horizontal ink near the
+        # actual frame rather than choosing a side by detector rounding.
+        band = cv2.cvtColor(im[roi[1]:roi[3]],cv2.COLOR_BGR2GRAY)
+        reach = max(10,int(.04*width))
+        def support(side):
+            dark = cv2.adaptiveThreshold(side,255,cv2.ADAPTIVE_THRESH_MEAN_C,
+                                         cv2.THRESH_BINARY_INV,15,6)
+            return int((np.count_nonzero(dark,axis=1)>.4*reach).sum())
+        left,right = support(band[:,:reach]),support(band[:,-reach:])
+        if max(left,right)>=2 and left!=right:
+            edges = ["left" if left>right else "right"]
+    if reason=="no_rails" and len(edges)!=1:
+        return
+    start = time.perf_counter()
+    source = im
+    if reason=="broken_rows":
+        l,t,r,b = roi
+        gray = cv2.cvtColor(im[t:b,l:r],cv2.COLOR_BGR2GRAY)
+        enhanced = cv2.addWeighted(gray,3,cv2.GaussianBlur(gray,(0,0),5),-2,0)
+        source = im.copy()
+        source[t:b,l:r] = cv2.cvtColor(enhanced,cv2.COLOR_GRAY2BGR)
+    size = 576 if reason=="no_rails" else 320
+    result = pipeline.fit_grid_roi(source,segmenter,roi,edges,resolution=size)
+    if result["state"] not in ("candidate_supported","visible_part_only") or result.get("columns")!=4:
+        return
+    pts = np.asarray(result["cells"]).reshape(-1,2)
+    pitch = np.ptp(pts[:,1])/result["row_count"]
+    if max(abs(pts[:,1].min()-y),abs(pts[:,1].max()-v)) > .6*pitch:
+        return
+    result["total_row"] = pipeline.total_row(im,result)
+    if result["total_row"]["state"]!="boxed_candidate":
+        return
+    result.update(route="direct",receipt_length="unknown")
+    result["timings_ms"]["short_grid"] = pipeline.elapsed(start)
+    return result
+
+
+def improved(im, box, *, prefetch=None, segmenter=None, template_lookup=None):
+    angles = [] if 0 < box[3]-box[1] < box[2]-box[0] else None
+    e = rails(im, box, angles=angles)
     if e is None:
         if prefetch and box[3]-box[1] > 2.3*(box[2]-box[0]):
             prefetch(paper=True)
-        e = rails(im, box, expanded=True)
+        e = rails(im, box, expanded=True, angles=angles)
     if e is None:
+        short = _short_grid(im,box,segmenter,"no_rails")
+        if short:
+            return short, "short_unet"
         return None, "no_rails"
     audit = {"start": time.perf_counter()}
     tables = [dict(xyxy=e.tolist(), score=1.0)]
     roi, _ = pipeline.area_for_table(im, tables[0])
     l, t, r, b = roi
     w = e[2] - e[0]
+    # A learned layout only changes the order of attempts. All line, row and
+    # total checks still run on the current photo. Standalone tools have no memory.
+    if template_lookup:
+        hint = template_lookup(im, e)
+        if hint:
+            start = time.perf_counter()
+            candidate = repair(im, e, hint['route']=='wrapped_product')
+            if candidate and candidate['row_count']==hint['rows']:
+                mesh = np.asarray(candidate['cells']).reshape(-1,4,32,2)
+                widths = np.linalg.norm(mesh[:,:,8]-mesh[:,:,0],axis=2).mean(0)
+                if np.max(abs(widths/widths.sum()-hint['widths'])) < .025:
+                    candidate['timings_ms']['template_repair'] = pipeline.elapsed(start)
+                    return candidate, hint['route']
     # Remove only the side margins beyond the confirmed outer rails.
     result = _candidate(
         im, tables, audit, rail_bounds=(e[0] - l - 0.012 * w, e[2] - l + 0.012 * w)
@@ -219,5 +390,14 @@ def improved(im, box, *, prefetch=None, segmenter=None):
         else:
             result = repair(im, e, fragmented)
         if result:
-            return result, "repair"
+            return result, "wrapped_product" if "wrapped_product" in result["timings_ms"] else "repair"
+        short = _short_grid(im,e,segmenter,audit["decision"])
+        if short:
+            return short, "short_unet"
+        if angles and audit["decision"] == "vertical_profile" and e[3]-e[1] < w:
+            start = time.perf_counter()
+            result = _tilted_short(im,e,angles)
+            if result:
+                result["timings_ms"]["deskew_repair"] = pipeline.elapsed(start)
+                return result, "tilted_geometry"
     return result, audit["decision"]
