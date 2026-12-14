@@ -72,8 +72,8 @@ def collect(folder, model, manifest, history):
     return r
 
 def metrics_html(r):
-    e=lambda x:escape(str(x)); u=r['unique']; n=u['unique']; a=r['accuracy']; model=r['model_sha256']
-    out=f'<section><h2>Уникальные наблюдения и версия CNN</h2><p>Различных входных файлов: <b>{n}</b>; повторов: {u["repeats"]}; без файла: {u["missing"]}; ошибок чтения: {len(u["errors"])}</p><p>Успешны во всех наблюдениях: {u["supported"]} из {n}; противоречивые результаты: {u["mixed"]}.</p><progress value="{min(n,30)}" max="30"></progress><p>До ориентировочного порога: {max(0,30-n)}. Сравнение по байтам, не по содержанию фотографии. Версии исторических запусков неизвестны.</p><p>SHA-256 текущего файла: <code>{e(model or "не найден")}</code></p></section><section><h2>Точность границ CNN и чистое время CPU</h2>'
+    e=lambda x:escape(str(x)); u=r['unique']; n=u['unique']; a=r['accuracy']; model=r['model_sha256']; target=r.get('min_observations',30)
+    out=f'<section><h2>Уникальные наблюдения и версия CNN</h2><p>Различных входных файлов: <b>{n}</b>; повторов: {u["repeats"]}; без файла: {u["missing"]}; ошибок чтения: {len(u["errors"])}</p><p>Успешны во всех наблюдениях: {u["supported"]} из {n}; противоречивые результаты: {u["mixed"]}.</p><progress value="{min(n,target)}" max="{target}"></progress><p>До ориентировочного порога: {max(0,target-n)}. Сравнение по байтам, не по содержанию фотографии. Версии исторических запусков неизвестны.</p><p>SHA-256 текущего файла: <code>{e(model or "не найден")}</code></p></section><section><h2>Точность границ CNN и чистое время CPU</h2>'
     if a:
         out+=f'<p>Правильные рамки: <b>{a["passed"]}/{a["n"]} ({a["passed"]/a["n"]:.1%})</b></p><progress value="{a["passed"]}" max="{a["n"]}"></progress><p>Средний IoU: {a["mean_iou"]:.1%}; медиана инференса: {a["median_ms"]:.2f} мс.</p><p>Допуск внутрь 1%, наружу 5% размера изображения. Независимость разметки должен подтвердить пользователь.</p>'
         out+='<details><summary>Ошибочные рамки</summary><ul>'+''.join(f'<li>{e(x["image"])}: IoU {x["iou"]:.1%}</li>' for x in a['rows'] if not x['ok'])+'</ul></details>'

@@ -9,6 +9,7 @@ from .iq_health import analyze_health
 from .iq_adaptive import analyze_adaptive
 from .iq_metrics import collect
 from .iq_advisor import advise
+from .iq_readiness import inspect_readiness
 
 
 def decide(data, min_new=10, min_hard=3, previous=None, comparison=None):
@@ -40,6 +41,7 @@ def main():
     p.add_argument('--health-min-observations',type=int,default=30)
     p.add_argument('--health-min-success',type=float,default=.95)
     p.add_argument("--accuracy-manifest",type=Path)
+    p.add_argument("--verify-training-data", action="store_true")
     a=p.parse_args()
     if a.health_min_observations<1 or not 0<a.health_min_success<=1: p.error('invalid health thresholds')
     if not a.dataset.is_dir() or min(a.min_new,a.min_hard)<1: p.error('invalid dataset or thresholds')
@@ -60,11 +62,13 @@ def main():
     report['metrics']=collect(a.dataset,ROOT/'models/fastest_grid.onnx',a.accuracy_manifest,a.report.with_name('iq_accuracy_history.json'))
     if report['health']['status']=='NORMAL' and report['metrics']['unique']['unique']<a.health_min_observations:
         report['health']['status']='INSUFFICIENT'
-    report['adaptive']=analyze_adaptive(report['health'],data)
+    report['adaptive']=analyze_adaptive(report['health'],data,report['metrics']['unique']['unique'])
+    report['metrics']['min_observations']=a.health_min_observations
     report['progress']=progress(data, previous, a.min_new, a.min_hard)
     report['baseline']=str(baseline) if previous is not None else None
     report['action']=ACTIONS[code]
     report['advisor']=advise(report, ROOT)
+    report['readiness']=inspect_readiness(ROOT,a.dataset,report,a.verify_training_data)
     a.report.parent.mkdir(parents=True,exist_ok=True)
     tmp=a.report.with_suffix(a.report.suffix+'.tmp'); tmp.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8'); tmp.replace(a.report)
     html=a.report.with_suffix('.html')
