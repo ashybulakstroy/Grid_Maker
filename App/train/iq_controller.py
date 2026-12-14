@@ -6,6 +6,8 @@ from .iq_data_analysis import analyze
 from .iq_model_comparison import compare
 from .iq_html_report import render, progress, ACTIONS
 from .iq_health import analyze_health
+from .iq_adaptive import analyze_adaptive
+from .iq_metrics import collect
 
 
 def decide(data, min_new=10, min_hard=3, previous=None, comparison=None):
@@ -36,6 +38,7 @@ def main():
     p.add_argument('--report',type=Path,default=ROOT/'reports/fastest_training/iq_report.json')
     p.add_argument('--health-min-observations',type=int,default=30)
     p.add_argument('--health-min-success',type=float,default=.95)
+    p.add_argument("--accuracy-manifest",type=Path)
     a=p.parse_args()
     if a.health_min_observations<1 or not 0<a.health_min_success<=1: p.error('invalid health thresholds')
     if not a.dataset.is_dir() or min(a.min_new,a.min_hard)<1: p.error('invalid dataset or thresholds')
@@ -53,6 +56,10 @@ def main():
     code,reason=decide(data,a.min_new,a.min_hard,previous,result)
     report=dict(decision=code,reason=reason,data=data,comparison=result,thresholds=dict(min_new=a.min_new,min_hard=a.min_hard))
     report['health']=analyze_health(a.dataset,a.health_min_observations,a.health_min_success)
+    report['metrics']=collect(a.dataset,ROOT/'models/fastest_grid.onnx',a.accuracy_manifest,a.report.with_name('iq_accuracy_history.json'))
+    if report['health']['status']=='NORMAL' and report['metrics']['unique']['unique']<a.health_min_observations:
+        report['health']['status']='INSUFFICIENT'
+    report['adaptive']=analyze_adaptive(report['health'],data)
     report['progress']=progress(data, previous, a.min_new, a.min_hard)
     report['baseline']=str(baseline) if previous is not None else None
     report['action']=ACTIONS[code]
