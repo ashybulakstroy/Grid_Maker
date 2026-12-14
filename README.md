@@ -254,6 +254,21 @@ FastestDet можно переобучить на своих фото. Моду�
 `check_receipt_memory.py` — прогон локальных WhatsApp-фикстур через
 `TestClient`. Это регрессионные проверки, а не независимый бенчмарк точности.
 
+## IQ-контроллер (FastestDet)
+
+`App/train/iq_controller.py` (ручной, без автопереобучения/замены модели)
+читает вердикты веб-отбора (`data/output/*/grid_training.json`) и пишет отчёт:
+
+```bat
+.venv\Scripts\python.exe -m App.train.iq_controller
+```
+
+Результат: `reports/fastest_training/iq_report.html` и `iq_report.json`.
+Исходная точка для отсчёта новых кандидатов — `iq_baseline.json` в папке отчёта
+(или `--baseline`). Реальное обучение запускается отдельно офлайн
+(`scripts/train_fastest_grid.py`), после проверки `collector.verified` и
+сравнения кандидата на независимом тесте.
+
 ## Запуск
 
 Главный модуль:
