@@ -1,10 +1,14 @@
-﻿"""Train the project FastestDet grid locator from verified grids or PicoDet pseudo-labels."""
+"""Train the project FastestDet grid locator from verified grids or PicoDet pseudo-labels."""
 from __future__ import annotations
 
 import argparse
 import csv
 import importlib
 import io
+import hashlib
+import json
+from datetime import datetime, timezone
+from .iq_safe_learning import backup, digest
 import subprocess
 import sys
 from pathlib import Path
@@ -98,13 +102,15 @@ class GridLocator(nn.Module):
         return (z.softmax(-1) * self.bins).sum(-1)
 
 
-def train(data, backbone, epochs: int, batch: int, seed: int) -> GridLocator:
+def train(data, backbone, epochs: int, batch: int, seed: int, weights=None, lr_scale=1.0) -> GridLocator:
     torch.manual_seed(seed)
     x, y = map(torch.stack, zip(*data))
     model = GridLocator(backbone).train()
+    if weights is not None:
+        model.load_state_dict(weights, strict=True)
     opt = torch.optim.AdamW([
-        {"params": model.net[0].parameters(), "lr": .00025},
-        {"params": model.net[1].parameters(), "lr": .001},
+        {"params": model.net[0].parameters(), "lr": .00025 * lr_scale},
+        {"params": model.net[1].parameters(), "lr": .001 * lr_scale},
     ])
     bins = model.bins
     for epoch in range(epochs):
@@ -155,6 +161,9 @@ def main():
     parser.add_argument("--threads", type=int, default=3)
     parser.add_argument("--seed", type=int, default=38)
     parser.add_argument("--min-images", type=int, default=8)
+    parser.add_argument("--weights", type=Path, help="Trusted V8 checkpoint; warm start, fresh optimizer")
+    parser.add_argument("--allow-fresh", action="store_true")
+    parser.add_argument("--lr-scale", type=float, default=None)
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     cv2.setNumThreads(args.threads)
@@ -163,21 +172,24 @@ def main():
     if args.epochs < 1 or args.batch_size < 1:
         parser.error("Invalid training settings")
     active = ROOT / "models/fastest_grid.onnx"
+    if args.output and (args.output.resolve() == active.resolve() or args.output.exists()):
+        parser.error("Output must be a new file, never active model")
     if args.verified_dataset:
         from .collector import verified
-        args.output = args.output or active.with_name("fastest_grid_candidate.onnx")
+        args.output = args.output or args.work_dir / "candidate.onnx"
         if args.output.resolve() == active.resolve():
             parser.error("Cannot replace active model")
         if not args.verified_dataset.is_dir():
             parser.error("Missing dataset")
-        data = [(tensor_image(im), torch.from_numpy(box)) for im, box in verified(args.verified_dataset)]
+        verified_items = list(verified(args.verified_dataset))
+        data = [(tensor_image(im), torch.from_numpy(box)) for im, box in verified_items]
         print(f"Verified samples: {len(data)}")
         if args.check_only:
             return
     else:
         if args.check_only:
             parser.error("--check-only requires --verified-dataset")
-        args.output = args.output or active
+        args.output = args.output or args.work_dir / "candidate.onnx"
         images = sorted(p for p in args.images.rglob("*") if p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".bmp"})
         if not images:
             parser.error(f"В каталоге нет изображений: {args.images}")
@@ -192,10 +204,40 @@ def main():
         print(f"Фото: {len(images)}, однозначные рамки PicoDet: {len(data)}", flush=True)
     if len(data) < args.min_images:
         parser.error(f"Недостаточно размеченных фото: {len(data)} из требуемых {args.min_images}")
+    if bool(args.weights) == bool(args.allow_fresh):
+        parser.error("Specify --weights or explicitly --allow-fresh")
+    if args.weights and not args.verified_dataset:
+        parser.error("Warm start requires verified dataset")
+    if args.lr_scale is None: args.lr_scale = .1 if args.weights else 1.0
+    if not 0 < args.lr_scale <= 1: parser.error("Invalid lr scale")
+    if args.output.resolve() == active.resolve() or args.output.exists():
+        parser.error("Output must be a new file, never active model")
+    if args.output.suffix.lower() != '.onnx': parser.error("Expected .onnx")
+    run = args.work_dir / ('run_' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ'))
+    run.mkdir(parents=True, exist_ok=False)
+    active_hash = digest(active)
+    backup(active, ROOT / 'models/grid_backups')
+    weights = None
+    if args.weights:
+        ck = torch.load(args.weights, map_location='cpu', weights_only=True)
+        if ck.get('architecture') != 'GridLocator-v1': raise ValueError('Incompatible checkpoint')
+        weights = ck['state_dict']
+    samples = ([{'pixels_sha256': hashlib.sha256(im).hexdigest(), 'box': box.tolist()} for im, box in verified_items]
+               if args.verified_dataset else [{'tensor_sha256': hashlib.sha256(x.numpy().tobytes()).hexdigest(), 'box': y.tolist()} for x,y in data])
+    manifest = dict(samples=samples, dataset=str(args.verified_dataset or args.images), active_sha256=active_hash,
+                    parent_checkpoint_sha256=digest(args.weights) if args.weights else None, epochs=args.epochs,
+                    batch_size=args.batch_size, seed=args.seed, lr_scale=args.lr_scale, status='started')
+    (run/'manifest.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
     backbone = fastdet_backbone(args.work_dir / "cache")
-    model = train(data, backbone, args.epochs, args.batch_size, args.seed)
-    export(model, args.output)
-    print(f"ONNX сохранён: {args.output}")
+    model = train(data, backbone, args.epochs, args.batch_size, args.seed, weights, args.lr_scale)
+    torch.save({'architecture':'GridLocator-v1','state_dict':model.state_dict()},run/'checkpoint.pt')
+    export(model, run/'candidate.onnx')
+    if digest(active)!=active_hash: raise RuntimeError('Active model changed externally')
+    args.output.parent.mkdir(parents=True,exist_ok=True)
+    with args.output.open('xb') as f: f.write((run/'candidate.onnx').read_bytes())
+    manifest.update(status='complete',candidate_sha256=digest(args.output),checkpoint_sha256=digest(run/'checkpoint.pt'))
+    (run/'manifest.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8')
+    print(f"ONNX сохранён: {args.output}; checkpoint: {run/'checkpoint.pt'}")
 
 
 if __name__ == "__main__":
