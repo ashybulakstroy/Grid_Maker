@@ -54,7 +54,7 @@ def status():
         return {'processing':processing.locked(), 'running_jobs':[k for k,v in jobs.items() if v['status']=='running'], 'ocr_warmup':warmup.snapshot()}
 
 @app.post('/api/process')
-async def recognize(file: UploadFile = File(...), rectify: bool = Form(False), fresh: bool = Form(False)):
+async def recognize(file: UploadFile = File(...), rectify: bool = Form(False), fresh: bool = Form(True)):
     data = await file.read(25_000_001)
     if len(data) > 25_000_000: raise HTTPException(413, 'Файл слишком большой')
     await run_in_threadpool(warmup.wait_primary)
@@ -76,7 +76,7 @@ def training_status():
                 ocr=collector.memory.stats,cache_hits=app.state.cache.hits)
 
 @app.post('/api/jobs', status_code=202)
-async def create_job(file: UploadFile = File(...), rectify: bool = Form(False), fresh: bool = Form(False)):
+async def create_job(file: UploadFile = File(...), rectify: bool = Form(False), fresh: bool = Form(True)):
     data = await file.read(25_000_001)
     if len(data) > 25_000_000: raise HTTPException(413, 'Файл слишком большой')
     await run_in_threadpool(warmup.wait_primary)

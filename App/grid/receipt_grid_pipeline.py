@@ -95,6 +95,41 @@ def solve(image, detector, segmenter, *, begin=None, missing_table_fallback=None
     return result
 
 
+def _merged_fragments(boxes):
+    """Join side-by-side detections split by a blank print stripe or fold."""
+    if len(boxes) < 2:
+        return None
+    boxes = sorted(([float(v) for v in b] for b in boxes), key=lambda b: b[0])
+    left = min(b[0] for b in boxes)
+    top = min(b[1] for b in boxes)
+    right = max(b[2] for b in boxes)
+    bottom = max(b[3] for b in boxes)
+    width, height = right-left, bottom-top
+    if width <= 0 or height <= 0 or not .18 < height/width < 4.6:
+        return None
+    area = width*height
+    if any((u-x)*(v-y) < .08*area for x,y,u,v in boxes):
+        return None
+    if sum((u-x)*(v-y) for x,y,u,v in boxes) < .60*area:
+        return None
+    for i, (x,y,u,v) in enumerate(boxes):
+        if v-y < .60*height:
+            return None
+        neighbours = False
+        for j, (a,c,d,e) in enumerate(boxes):
+            if i == j:
+                continue
+            overlap_y = max(0, min(v,e)-max(y,c))
+            overlap_x = max(0, min(u,d)-max(x,a))
+            gap_x = max(0, max(x,a)-min(u,d))
+            if overlap_y >= .60*min(v-y, e-c) and (overlap_x > 0 or gap_x <= .15*width):
+                neighbours = True
+                break
+        if not neighbours:
+            return None
+    return [left, top, right, bottom]
+
+
 def _retry_grid(image, detector, segmenter, previous, refine_folds):
     # Optional experimental policy. Standard callers retain both retry attempts.
     policy = getattr(segmenter, "retry_policy", None)
@@ -111,17 +146,24 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
     edges = previous["frame_edges"]
     if edges:
         return
+    merged = None
     if previous["reasons"] == ["roi_ambiguous"]:
-        # Only collapse duplicate detections nested inside one table.
+        # Collapse duplicate detections nested inside one table. A blank thermal
+        # stripe can instead split the table into side-by-side fragments.
         boxes = [t["xyxy"] for t in detector.table(image)]
         if not boxes:
             return
         outer = max(boxes, key=lambda b: (b[2]-b[0])*(b[3]-b[1]))
         l,t,r,b = outer
-        for x,y,u,v in boxes:
-            overlap = max(0,min(r,u)-max(l,x))*max(0,min(b,v)-max(t,y))
-            if overlap < .95*(u-x)*(v-y):
+        nested = all(
+            max(0,min(r,u)-max(l,x))*max(0,min(b,v)-max(t,y)) >= .95*(u-x)*(v-y)
+            for x,y,u,v in boxes
+        )
+        if not nested:
+            merged = _merged_fragments(boxes)
+            if merged is None:
                 return
+            outer = merged
         roi, edges = area_for_table(image, {"xyxy":outer})
     elif previous["reasons"] == ["missing_table_on_regular_paper"]:
         from long_receipt_grid import paper_roi
@@ -153,11 +195,14 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
         elif (not previous.get("_attempted_compact") and previous.get("route") == "picodet"
               and previous["reasons"] == ["weak_printed_support"]):
             attempts.insert(0, (roi, 512, 2.04, False))
-    if (not refine_folds and previous["reasons"] == ["roi_ambiguous"]
+    if (not refine_folds and merged is None and previous["reasons"] == ["roi_ambiguous"]
             and min(r-l,b-t) >= .85*max(r-l,b-t)):
         # The nested detections agree on the outer box. Try a smaller
         # single pass before the original two full-resolution attempts.
         attempts.insert(0, (roi, 608, 1.45, False))
+    if not refine_folds and merged is not None:
+        # A single pass over the joined region is cheaper than the 768 attempts.
+        attempts.insert(0, (roi, 512, 1.45, False))
     for region, size, aspect, enhance in attempts:
         if size == 768 and region == previous.get("_attempted_roi"):
             continue
@@ -186,7 +231,9 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
         candidate["total_row"] = total_row(image, candidate)
         if candidate["total_row"]["state"] != "boxed_candidate":
             continue
-        if size == 608:
+        if merged is not None:
+            candidate["retry_method"] = "merged_fragments"
+        elif size == 608:
             candidate["retry_method"] = "nested_single"
         elif size != 768:
             candidate["retry_method"] = "two_tiles_clahe" if enhance else "two_tiles"
