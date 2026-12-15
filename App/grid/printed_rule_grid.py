@@ -205,6 +205,70 @@ def select_rules(horizontal, vertical, shape, frame_edges):
     return lines, rails, center, float(endpoint_error)
 
 
+def follow_frame_edge(gray, shape, rail, rows, rails):
+    """Let a frame-edge cap follow the printed border while it stays in frame."""
+    height, width = shape
+    scale = (gray.shape[1]/width, gray.shape[0]/height)
+    middle = rail.at(height/2)
+    if middle < width*.25:
+        base, sign, neighbour = 0., 1., rails[1]
+    elif middle > width*.75:
+        base, sign, neighbour = width-1., -1., rails[-2]
+    else:
+        return rail
+    top, bottom = rows[0].at(base), rows[-1].at(base)
+    if bottom-top < height*.25:
+        return rail
+    margin = max(8, round(.10*width))
+    count = 36
+    ys = np.linspace(top, bottom, count)
+    offsets = sign*np.arange(0, margin+.01, .5)
+    samples = ridge_scores(gray, np.full_like(ys, base), ys, 1, offsets, scale).astype(np.float32)
+    contrast = np.minimum(samples[:-8], samples[8:]) - samples[4:-4]
+    offsets = offsets[4:-4]
+    # Only the strip next to the frame can hold the clipped table border.
+    reach = neighbour.at(ys) if sign > 0 else width-1-neighbour.at(ys)
+    contrast[np.abs(offsets)[:, None] >= np.maximum(3., .55*reach)[None, :]] = -1e3
+    best = contrast.argmax(axis=0)
+    score = contrast[best, np.arange(count)]
+    inward = offsets[best]*sign
+    keep = (score > 3.5) & (inward > .75)
+    if keep.sum() < 5:
+        return rail
+    py, pd = ys[keep], inward[keep]
+    # Robust line fit: the printed border is straight, other ink near the edge is not.
+    i, j = np.triu_indices(len(py), 1)
+    span = py[j]-py[i]
+    valid = np.abs(span) >= 4
+    i, j, span = i[valid], j[valid], span[valid]
+    if not len(i):
+        return rail
+    slope = (pd[j]-pd[i])/span
+    ok = np.abs(slope) <= .30
+    i, j, slope = i[ok], j[ok], slope[ok]
+    if not len(i):
+        return rail
+    intercept = pd[i]-slope*py[i]
+    residual = np.abs(pd[None, :]-(slope[:, None]*py[None, :]+intercept[:, None]))
+    support = (residual <= 1.1).sum(axis=1)
+    best = int(support.argmax())
+    if support[best] < max(5, round(.28*count)):
+        return rail
+    slope_fit, intercept_fit = slope[best], intercept[best]
+    for _ in range(2):
+        inlier = np.abs(pd-(slope_fit*py+intercept_fit)) <= 1.1
+        if inlier.sum() < max(5, round(.28*count)):
+            return rail
+        slope_fit, intercept_fit = np.polyfit(py[inlier], pd[inlier], 1)
+    if abs(slope_fit) > .30 or not 1.0 <= slope_fit*top+intercept_fit <= margin:
+        return rail
+    knots = np.unique(np.r_[0., np.linspace(top, bottom, 21), height-1.])
+    curve = np.clip(base+sign*(slope_fit*knots+intercept_fit), 0, width-1)
+    if np.ptp(curve) < .75:
+        return rail
+    return Rule(rail.axis, knots, curve, rail.start, rail.stop, rail.support, rail.source)
+
+
 def trace(image, mask, frame_edges=()):
     for rotation in (0, 1, 3, 2):
         _, horizontal_mask, vertical_mask = oriented(image[:1, :1], mask, rotation)

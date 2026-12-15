@@ -12,7 +12,8 @@ from wired_table_rec.table_structure_unet import TSRUnet
 from printed_fold_repair import repair_fold, selective_fold
 from printed_total import total_row
 from printed_rule_grid import (
-    align_printed_rows, line_mask, map_cells, polygon_grid, recover_rows, refine, refine_name_separator, trace,
+    align_printed_rows, follow_frame_edge, line_mask, map_cells, polygon_grid, recover_rows, refine,
+    refine_name_separator, trace,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,7 +27,10 @@ def area_for_table(image, table):
     w, h = image.shape[1], image.shape[0]
     x0, y0, x1, y1 = table["xyxy"]
     pad = max(26, round(.04*(x1-x0)))
-    edges = [name for name,gap in zip(("left","top","right","bottom"),(x0,y0,w-x1,h-y1)) if gap <= 4]
+    # The detector box is quantized to its 608 px input, so a table cut by the
+    # frame can sit a few pixels clear of the edge.
+    limit = max(4, round(.01*min(w, h)))
+    edges = [name for name,gap in zip(("left","top","right","bottom"),(x0,y0,w-x1,h-y1)) if gap <= limit]
     return [max(0,math.floor(x0-pad)),max(0,math.floor(y0-pad)),
             min(w,math.ceil(x1+pad)),min(h,math.ceil(y1+pad))], edges
 
@@ -130,6 +134,14 @@ def _merged_fragments(boxes):
     return [left, top, right, bottom]
 
 
+def _inside_frame(points, edges, shape):
+    """Cells may touch the frame only on the sides where the table is clipped."""
+    h, w = shape[:2]
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    return not ((lo[0] <= 3 and "left" not in edges) or (lo[1] <= 3 and "top" not in edges)
+                or (hi[0] >= w-4 and "right" not in edges) or (hi[1] >= h-4 and "bottom" not in edges))
+
+
 def _retry_grid(image, detector, segmenter, previous, refine_folds):
     # Optional experimental policy. Standard callers retain both retry attempts.
     policy = getattr(segmenter, "retry_policy", None)
@@ -173,7 +185,7 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
             return
         box = np.asarray(tables[0]["xyxy"]) + [x,y,x,y]
         roi, edges = area_for_table(image, {"xyxy":box})
-    if not roi or edges:
+    if not roi or (edges and merged is None):
         return
     l,t,r,b = roi
     pad = round(min(r-l,b-t)/6)
@@ -211,7 +223,7 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
             gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
             enhanced = cv2.createCLAHE(2.0, (12, 12)).apply(gray)
             source = cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
-        candidate = fit_grid_roi(source,segmenter,region,[],resolution=size,
+        candidate = fit_grid_roi(source,segmenter,region,edges,resolution=size,
                                  tile_aspect=aspect,align_ink=True,refine_folds=refine_folds)
         if (not refine_folds and region == roi and previous.get("route") == "fairscan_tiled"
                 and candidate.get("tile_count", 1) >= 3
@@ -223,10 +235,11 @@ def _retry_grid(image, detector, segmenter, previous, refine_folds):
             if l <= box[0] and t <= box[1] and r >= box[2] and b >= box[3]:
                 previous["retry_skipped"] = "weak_full_paper_expansion"
                 return
-        if candidate["state"] != "candidate_supported" or candidate["row_count"] < 3:
+        if (candidate["state"] not in ("candidate_supported", "visible_part_only")
+                or candidate["row_count"] < 3):
             continue
         points = np.asarray(candidate["cells"]).reshape(-1,2)
-        if np.any(points.min(axis=0)<=3) or np.any(points.max(axis=0)>=np.array(image.shape[1::-1])-4):
+        if not _inside_frame(points, set(edges), image.shape):
             continue
         candidate["total_row"] = total_row(image, candidate)
         if candidate["total_row"]["state"] != "boxed_candidate":
@@ -424,6 +437,9 @@ def fit_grid_roi(image, segmenter, roi, edges, *, result=None, resolution=None, 
     rotation, shape, (rows,rails,_,endpoint_error) = fitted
     start = time.perf_counter()
     gray = cv2.cvtColor(np.ascontiguousarray(np.rot90(crop, rotation)), cv2.COLOR_BGR2GRAY)
+    if any(rail.source == "image_edge" for rail in rails):
+        rails = [follow_frame_edge(gray,shape,rail,rows,rails) if rail.source == "image_edge" else rail
+                 for rail in rails]
     rows,rails = refine(gray,0,shape,rows,rails)
     rows = recover_rows(gray,0,shape,rows,rails)
     if rotation == 0 and len(rows) >= 2:
@@ -507,8 +523,13 @@ def _finalize_grid(result, rows, rails, shape, roi, rotation, endpoint_error, ed
                   else np.column_stack((rule.curve,rule.knots)))
         if rule.source == "image_edge":
             # Restrict the cap drawing to the reconstructed table.
-            stops = [row.at(rule.curve[0]) for row in (rows[0],rows[-1])]
-            coords = np.column_stack(([rule.curve[0]]*2, stops))
+            x = rule.curve[0]
+            y0, y1 = rows[0].at(x), rows[-1].at(x)
+            for _ in range(3):
+                x = float(rule.at((y0+y1)/2))
+                y0, y1 = rows[0].at(x), rows[-1].at(x)
+            stops = np.linspace(y0, y1, 33)
+            coords = np.column_stack((rule.at(stops), stops))
         result["rules"].append({"axis":"row" if rule.axis==0 else "column",
                                 "source":rule.source,"contrast_support":rule.support,
                                 "polyline":map_cells([coords],roi,rotation,shape)[0]})

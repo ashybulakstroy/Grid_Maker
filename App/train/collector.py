@@ -72,7 +72,8 @@ def printed_rules(cells, image):
         x,y = np.rint(samples.reshape(len(rules),-1,2)).astype(int).transpose(2,0,1)
         profile = np.stack([gray[y+i*dy,x+i*dx] for i in (-5,-2,-1,0,1,2,5)]).astype(float)
         contrast = np.minimum(profile[0],profile[-1]) - profile[1:-1].min(0)
-        if (contrast > 18).mean(axis=1).min() < .45:
+        # Faint thermal or compressed lines can stay below 18 grey levels.
+        if (contrast > 12).mean(axis=1).min() < .45:
             return False
     return True
 
