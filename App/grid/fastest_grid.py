@@ -297,19 +297,22 @@ def _short_grid(im, box, segmenter, reason):
     pad = int((.065 if reason=="shape_or_edge" else .075)*width)
     roi = [max(0,int(x-pad)),max(0,int(y-pad)),min(w,int(u+pad)),min(h,int(v+pad))]
     edges = [side for side,limit in (("left",x),("right",w-u)) if limit<=4]
-    if reason=="no_rails" and not edges and min(x,w-u)<=pad:
-        # Padding can reach both sides. Look for horizontal ink near the
-        # actual frame rather than choosing a side by detector rounding.
+    touching = [side for side,edge in (("left",roi[0]==0),("right",roi[2]==w)) if edge]
+    if reason=="no_rails" and not edges and touching:
+        # Padding can reach the frame. Look for horizontal ink near the
+        # actual image frame rather than choosing a side by detector rounding.
         band = cv2.cvtColor(im[roi[1]:roi[3]],cv2.COLOR_BGR2GRAY)
         reach = max(10,int(.04*width))
         def support(side):
-            dark = cv2.adaptiveThreshold(side,255,cv2.ADAPTIVE_THRESH_MEAN_C,
+            strip = band[:,:reach] if side=="left" else band[:,-reach:]
+            dark = cv2.adaptiveThreshold(strip,255,cv2.ADAPTIVE_THRESH_MEAN_C,
                                          cv2.THRESH_BINARY_INV,15,6)
             return int((np.count_nonzero(dark,axis=1)>.4*reach).sum())
-        left,right = support(band[:,:reach]),support(band[:,-reach:])
+        left = support("left") if "left" in touching else 0
+        right = support("right") if "right" in touching else 0
         if max(left,right)>=2 and left!=right:
             edges = ["left" if left>right else "right"]
-    if reason=="no_rails" and len(edges)!=1:
+    if len(edges)>1:
         return
     start = time.perf_counter()
     source = im

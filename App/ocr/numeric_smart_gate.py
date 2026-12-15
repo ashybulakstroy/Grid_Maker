@@ -30,7 +30,9 @@ def single_line_evidence(image):
     for i,(x,y,cw,ch,a) in enumerate(stats[1:],1):
         horizontal = (y <= .25*h or y+ch >= .75*h) and cw >= max(.45*w, 2.3*ref) and ch <= max(6,.38*ref) and cw >= 6*ch
         vertical = (x <= 3 or x+cw >= w-3) and ch >= 2.1*ref and cw <= 2
-        if horizontal or vertical:
+        # A tiny speck on the cell border is noise, not a second digit line.
+        speck = a < 8 and (x <= 3 or x+cw >= w-3 or y <= 2 or y+ch >= h-3)
+        if horizontal or vertical or speck:
             bw[labels==i] = 0
     # Fragmented thin horizontal rules can be composed of short disconnected
     # pieces. Require a wide aggregate envelope AND a very shallow edge band.

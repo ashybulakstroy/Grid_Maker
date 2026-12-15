@@ -29,7 +29,7 @@ def segments_v1(image):
     if not heights: return [], 'uncertain'
     glyph=float(np.median(heights)); merged=[]
     for a,b in raw:
-        if merged and a-merged[-1][1]<=max(1,int(glyph*.20)):
+        if merged and a-merged[-1][1]<=max(1,int(glyph*.10)):
             merged[-1]=(merged[-1][0],b)
         else: merged.append((a,b))
     bands=[(a,b) for a,b in merged if b-a>=max(3,glyph*.35)]
