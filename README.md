@@ -270,8 +270,31 @@ FastestDet можно переобучить на своих фото. Моду�
 Результат: `reports/fastest_training/iq_report.html` и `iq_report.json`.
 Исходная точка для отсчёта новых кандидатов — `iq_baseline.json` в папке отчёта
 (или `--baseline`). Реальное обучение запускается отдельно офлайн
-(`scripts/train_fastest_grid.py`), после проверки `collector.verified` и
+(`scripts/train_fastest_grid.py`), после проверки фильтром GridLocator V11 и
 сравнения кандидата на независимом тесте.
+
+## Фильтр GridLocator V11
+
+`App/train/gridlocator_filter_v11.py` — смягчённый офлайн-отбор кадров для тренера
+FastestDet (`--verified-dataset`). Подключён в `App/train/fastestdet.py` вместо
+`collector.verified`; `App/train/iq_readiness.py` проверяет тем же фильтром.
+Строгий `collector.py`, веб-отбор, OCR Memory и модели не изменяются.
+
+Сохранены проверки структуры сетки, области итога (`footer_geometry`), опоры на
+печатные линии, нумерации строк, `bounds()` (края кадра, печатные линии, обрезка),
+дубликатов и контрольной выборки, ручных правок. Отключены проверки текста, цен,
+количества, арифметики и сверки печатного итога. Отсутствие `line_support` у
+маршрутов direct/PicoDet трактуется как `weak_lines` (консервативно).
+
+Автономный HTML-отчёт со встроенными изображениями, легендой и списком отказов:
+
+```bat
+.venv\Scripts\python.exe -m App.train.gridlocator_filter_v11 --report reports\fastest_training\filter_v11
+```
+
+Проверка на текущем датасете: строгий отбор — 3 кадра, V11 — 4, дополнительно
+принят 1, потерянных строгих — 0. Каждая новая рамка проверяется визуально по
+`report.html`, затем выполняется `-m App.train.fastestdet --verified-dataset data\output --check-only`.
 
 ## Запуск
 

@@ -1,4 +1,4 @@
-"""Read-only readiness checks; optional collector verification, no training."""
+"""Read-only readiness checks; optional V11 filter verification, no training."""
 import ast
 import hashlib
 from html import escape
@@ -24,10 +24,10 @@ def inspect_readiness(root, dataset, report, verify=False):
     count=None; error=None
     if verify:
         try:
-            from .collector import verified
+            from .gridlocator_filter_v11 import verified
             count=sum(1 for _ in verified(dataset))
         except Exception as exc: error=str(exc)
-    add('Пригодные примеры','OK' if count is not None and count>=8 else 'FAIL' if count is not None or error else 'UNKNOWN',f'Штатный collector.verified: {count}; ориентир 8 (дефолт изученного тренера). Это не ручная разметка.' if count is not None else ('Ошибка проверки: '+error if error else 'Запустите с --verify-training-data для повторной проверки коллектором.'))
+    add('Пригодные примеры','OK' if count is not None and count>=8 else 'FAIL' if count is not None or error else 'UNKNOWN',f'Фильтр GridLocator V11: {count}; ориентир 8 (дефолт изученного тренера). Это не ручная разметка.' if count is not None else ('Ошибка проверки: '+error if error else 'Запустите с --verify-training-data для повторной проверки фильтром V11.'))
     safe={'--verified-dataset','--output'}<=flags and 'Cannot replace active model' in source
     add('Отдельный выход модели','UNKNOWN' if safe else 'FAIL','Найдены признаки защиты рабочего ONNX в режиме verified-dataset; требуется проверка перед запуском.' if safe else 'Защита рабочего файла не подтверждена.')
     backups=[]

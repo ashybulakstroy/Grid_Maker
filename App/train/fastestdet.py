@@ -175,7 +175,7 @@ def main():
     if args.output and (args.output.resolve() == active.resolve() or args.output.exists()):
         parser.error("Output must be a new file, never active model")
     if args.verified_dataset:
-        from .collector import verified
+        from .gridlocator_filter_v11 import verified
         args.output = args.output or args.work_dir / "candidate.onnx"
         if args.output.resolve() == active.resolve():
             parser.error("Cannot replace active model")

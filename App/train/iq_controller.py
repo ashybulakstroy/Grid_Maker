@@ -26,7 +26,7 @@ def decide(data, min_new=10, min_hard=3, previous=None, comparison=None):
     new={k:v for k,v in data['samples'].items() if k not in previous}
     hard=sum(v=='HARD' for v in new.values())
     if len(new)>=min_new and hard>=min_hard:
-        return 'CHECK_AND_TRAIN', 'Накопились новые кандидаты; перепроверьте collector.verified и рассмотрите экспериментальное обучение.'
+        return 'CHECK_AND_TRAIN', 'Накопились новые кандидаты; перепроверьте фильтр GridLocator V11 и рассмотрите экспериментальное обучение.'
     return 'COLLECT', 'Порог новых кандидатов пока не достигнут. Отказы OCR сами по себе не доказывают ошибку CNN.'
 
 
