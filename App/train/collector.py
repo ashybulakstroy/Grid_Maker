@@ -29,8 +29,10 @@ def rejection(d):
     total = parse_number(d['total'])
     if not total or total != parse_number(d['computed_total']):
         return 'total'
-    if (g['total_state'] != 'boxed_candidate' or
-            (d.get('footer_focus') or {}).get('status') != 'grid_boxed_total' or
+    focus = d.get('footer_focus') or {}
+    focus_confirmed = (focus.get('status') == 'grid_boxed_total' or
+                       (focus.get('accepted') is True and parse_number(focus.get('result')) == total))
+    if (g['total_state'] != 'boxed_candidate' or not focus_confirmed or
             not any(parse_number(x['text']) == total for x in d['footer_ocr'])):
         return 'printed_total'
     rows, cols = g['line_support']
