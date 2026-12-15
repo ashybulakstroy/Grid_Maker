@@ -1,5 +1,6 @@
 """Read existing collector verdicts; never modify production artifacts."""
 import json
+from .iq_input_quality import input_cropped
 from collections import Counter
 from pathlib import Path
 
@@ -10,6 +11,14 @@ def analyze(folder):
     jobs = sorted(Path(folder).glob('*/receipt.json'))
     for receipt in jobs:
         job = receipt.parent
+        try:
+            d = json.loads(receipt.read_text(encoding='utf-8'))
+            if input_cropped(d):
+                counts['INPUT_CROPPED'] += 1
+                continue
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            errors.append({'job':job.name,'error':str(exc)})
+            continue
         path = job / 'grid_training.json'
         if not path.exists():
             counts['PENDING'] += 1

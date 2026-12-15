@@ -1,4 +1,5 @@
 """Offline operational indicators from existing Grid Maker receipts."""
+from .iq_input_quality import input_cropped
 import json
 import math
 from collections import Counter
@@ -7,7 +8,7 @@ from statistics import median
 
 def analyze_health(folder, min_observations=30, min_success=0.95):
     counts, reasons = Counter(), Counter()
-    times, issues = [], []
+    times, issues, cropped = [], [], []
     for job in sorted(folder.iterdir()):
         if not job.is_dir():
             continue
@@ -25,6 +26,10 @@ def analyze_health(folder, min_observations=30, min_success=0.95):
             a = g.get('routing', {})
             if 'fastest_ms' not in a:
                 counts['not_observed'] += 1
+                continue
+            if input_cropped(d):
+                counts['input_cropped'] += 1
+                cropped.append(job.name)
                 continue
             counts['attempts'] += 1
             ms = a['fastest_ms']
@@ -60,5 +65,5 @@ def analyze_health(folder, min_observations=30, min_success=0.95):
     else:
         status = 'NORMAL'
     return dict(status=status, counts=dict(counts), rate=rate, median_route_ms=median(times) if times else None,
-                timing_count=len(times), reasons=dict(reasons), issues=issues, min_observations=min_observations,
+                timing_count=len(times), cropped_jobs=cropped, reasons=dict(reasons), issues=issues, min_observations=min_observations,
                 min_success=min_success, confirmed_accuracy=None)

@@ -1,4 +1,5 @@
 """Offline measurements; never modify model weights or receipt artifacts."""
+from .iq_input_quality import input_cropped
 import hashlib, json, math
 from pathlib import Path
 from statistics import median
@@ -12,7 +13,7 @@ def digest(path):
     return h.hexdigest()
 
 def unique_observations(folder):
-    groups={}; missing=0; errors=[]
+    groups={}; missing=0; errors=[]; cropped=set()
     for p in sorted(Path(folder).glob('*/receipt.json')):
         try:
             d=json.loads(p.read_text(encoding='utf-8')); g=d.get('geometry',{}); a=g.get('routing',{})
@@ -21,10 +22,13 @@ def unique_observations(folder):
             f=p.parent/'input.bin'
             if not f.is_file(): missing+=1; continue
             key=digest(f)
+            if input_cropped(d):
+                cropped.add(key)
+                continue
             ok=not a.get('fastest_error') and a.get('fastest_decision')!='invalid_bounds' and a.get('decision')=='fastest_grid' and g.get('state')=='candidate_supported'
             groups.setdefault(key,[]).append(bool(ok))
         except (OSError,ValueError,TypeError,AttributeError) as exc: errors.append(str(exc))
-    return dict(unique=len(groups), repeats=sum(len(v)-1 for v in groups.values()), supported=sum(all(v) for v in groups.values()), mixed=sum(any(v) and not all(v) for v in groups.values()), missing=missing, errors=errors)
+    return dict(cropped_unique=len(cropped), unique=len(groups), repeats=sum(len(v)-1 for v in groups.values()), supported=sum(all(v) for v in groups.values()), mixed=sum(any(v) and not all(v) for v in groups.values()), missing=missing, errors=errors)
 
 def accuracy(model, manifest):
     import cv2, numpy as np, onnxruntime as ort
@@ -73,7 +77,7 @@ def collect(folder, model, manifest, history):
 
 def metrics_html(r):
     e=lambda x:escape(str(x)); u=r['unique']; n=u['unique']; a=r['accuracy']; model=r['model_sha256']; target=r.get('min_observations',30)
-    out=f'<section><h2>Уникальные наблюдения и версия CNN</h2><p>Различных входных файлов: <b>{n}</b>; повторов: {u["repeats"]}; без файла: {u["missing"]}; ошибок чтения: {len(u["errors"])}</p><p>Успешны во всех наблюдениях: {u["supported"]} из {n}; противоречивые результаты: {u["mixed"]}.</p><progress value="{min(n,target)}" max="{target}"></progress><p>До ориентировочного порога: {max(0,target-n)}. Сравнение по байтам, не по содержанию фотографии. Версии исторических запусков неизвестны.</p><p>SHA-256 текущего файла: <code>{e(model or "не найден")}</code></p></section><section><h2>Точность границ CNN и чистое время CPU</h2>'
+    out=f'<section><h2>Уникальные наблюдения и версия CNN</h2><p>Различных входных файлов для оценки: <b>{n}</b>; обрезанных уникальных файлов отдельно: {u["cropped_unique"]}; повторов: {u["repeats"]}; без файла: {u["missing"]}; ошибок чтения: {len(u["errors"])}</p><p>Успешны во всех наблюдениях: {u["supported"]} из {n}; противоречивые результаты: {u["mixed"]}.</p><progress value="{min(n,target)}" max="{target}"></progress><p>До ориентировочного порога: {max(0,target-n)}. Сравнение по байтам, не по содержанию фотографии. Версии исторических запусков неизвестны.</p><p>SHA-256 текущего файла: <code>{e(model or "не найден")}</code></p></section><section><h2>Точность границ CNN и чистое время CPU</h2>'
     if a:
         out+=f'<p>Правильные рамки: <b>{a["passed"]}/{a["n"]} ({a["passed"]/a["n"]:.1%})</b></p><progress value="{a["passed"]}" max="{a["n"]}"></progress><p>Средний IoU: {a["mean_iou"]:.1%}; медиана инференса: {a["median_ms"]:.2f} мс.</p><p>Допуск внутрь 1%, наружу 5% размера изображения. Независимость разметки должен подтвердить пользователь.</p>'
         out+='<details><summary>Ошибочные рамки</summary><ul>'+''.join(f'<li>{e(x["image"])}: IoU {x["iou"]:.1%}</li>' for x in a['rows'] if not x['ok'])+'</ul></details>'
