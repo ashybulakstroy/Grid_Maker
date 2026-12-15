@@ -31,8 +31,7 @@ def rejection(d):
         return 'total'
     if (g['total_state'] != 'boxed_candidate' or
             (d.get('footer_focus') or {}).get('status') != 'grid_boxed_total' or
-            not any(parse_number(x['text']) == total and x['confidence'] >= .85
-                    for x in d['footer_ocr'])):
+            not any(parse_number(x['text']) == total for x in d['footer_ocr'])):
         return 'printed_total'
     rows, cols = g['line_support']
     if (rows or 0) < .45 or (cols or 0) < .45:

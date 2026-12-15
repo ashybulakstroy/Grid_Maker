@@ -1309,6 +1309,49 @@ def read_isolated_quantity(crop):
     return None
 
 
+def _reread_boxed_total(crop, line, value):
+    best = dict(line or {})
+    best_conf = float(best.get('confidence') or 0)
+    if best_conf >= .85:
+        return best, []
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    h, w = gray.shape[:2]
+    variants = []
+    for scale in (2, 3):
+        up = cv2.resize(gray, (max(1, w * scale), max(1, h * scale)), interpolation=cv2.INTER_CUBIC)
+        variants.append((f'gray_x{scale}', up))
+        blur = cv2.GaussianBlur(up, (3, 3), 0)
+        _, otsu = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        variants.append((f'otsu_x{scale}', otsu))
+        variants.append((f'otsu_inv_x{scale}', 255 - otsu))
+        adapt = cv2.adaptiveThreshold(up, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 9)
+        variants.append((f'adapt_x{scale}', adapt))
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 2))
+    up3 = cv2.resize(gray, (max(1, w * 3), max(1, h * 3)), interpolation=cv2.INTER_CUBIC)
+    variants.append(('clahe_x3', clahe.apply(up3)))
+    attempts = []
+    for name, im in variants:
+        with rec_scope(['receipt_total'], 'grid_boxed_total_reread'):
+            cand = read_line(im)
+        if not cand:
+            continue
+        cand_val = number(cand.get('text'))
+        cand_conf = float(cand.get('confidence') or 0)
+        attempt = {'variant': name, 'text': cand.get('text'), 'confidence': cand_conf,
+                   'value': str(cand_val) if cand_val is not None else None}
+        if cand_val == value and cand_conf > best_conf:
+            best = {**best, **cand, 'reread': True, 'reread_variant': name}
+            best_conf = cand_conf
+            attempt['accepted'] = True
+            attempts.append(attempt)
+            if best_conf >= .95:
+                break
+        else:
+            attempt['accepted'] = False
+            attempts.append(attempt)
+    return best, attempts
+
+
 def read_boxed_total(image, polygon, bottom):
     """Read the printed amount along its curved borders, without text detection."""
     if polygon is None or len(polygon)<4 or len(polygon)%2:
@@ -1335,8 +1378,9 @@ def read_boxed_total(image, polygon, bottom):
     value = number(line['text'])
     if value is None or value <= 0 or value.as_tuple().exponent < -2:
         return None
+    line, reread_attempts = _reread_boxed_total(crop, line, value)
     line['bbox'] = [top[0].tolist(),top[-1].tolist(),lower[-1].tolist(),lower[0].tolist()]
-    attempt = dict(strategy='grid_boxed_total',total=str(value),lines=[line])
+    attempt = dict(strategy='grid_boxed_total',total=str(value),lines=[line], reread_attempts=reread_attempts)
     return dict(boxed=True,total=str(value),lines=[line],attempts=[attempt],y_bottom=bottom,
                 footer_focus=dict(status='grid_boxed_total',accepted=True,result=str(value)))
 
