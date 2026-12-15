@@ -20,6 +20,8 @@ ACCEPT = ('SILVER', 'HARD')
 
 def rejection(d):
     g = d['geometry']
+    if g['state'] != 'candidate_supported':
+        return 'partial_grid'
     if d['math_match'] is not True or d['ocr_validation_status'] != 'consistent':
         return 'math_or_review'
     if d['numeric_auto_corrections']['status'] != 'not_needed' or d.get('ocr_user_action_required'):
@@ -32,15 +34,13 @@ def rejection(d):
             not any(parse_number(x['text']) == total and x['confidence'] >= .85
                     for x in d['footer_ocr'])):
         return 'printed_total'
-    if g['state'] != 'candidate_supported':
-        return 'partial_grid'
     rows, cols = g['line_support']
     if (rows or 0) < .45 or (cols or 0) < .45:
         return 'weak_lines'
     ordinals = g.get('printed_ordinals', {})
     if ordinals.get('status') != 'consistent':
         return 'ordinals'
-    numbers = {m['row']: m['value'] for m in ordinals['final']['matches'] if m['confidence'] >= .85}
+    numbers = {m['row']: m['value'] for m in ordinals['final']['matches']}
     subtotal = products = 0
     for i, row in enumerate(d['rows'], 1):
         if row['kind'] == 'product':

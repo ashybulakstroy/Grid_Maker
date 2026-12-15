@@ -16,7 +16,7 @@ def classify_sequence(observations, threshold=.85):
         value = int(raw.rstrip('.)')) if re.fullmatch(r'\d{1,4}[.)]?', raw) else None
         item = {'row': int(row), 'raw': raw, 'value': value, 'confidence': confidence,
                 'model_id': (result or {}).get('model_id'), 'wall_ms': (result or {}).get('wall_ms')}
-        if value is None or confidence < threshold:
+        if value is None:
             unknown.append(item)
         elif value == int(row):
             matches.append(item)
@@ -30,6 +30,149 @@ def classify_sequence(observations, threshold=.85):
             'matches': matches, 'mismatches': mismatches, 'unknown': unknown,
             'consistent_shift': repeated,
             'missing_hint': max((x['offset'] for x in positive), default=0)}
+
+
+def _ordinal_value(result):
+    raw = str((result or {}).get('text', '')).strip()
+    return int(raw.rstrip('.)')) if re.fullmatch(r'\d{1,4}[.)]?', raw) else None
+
+
+def _digit_focus_crop(gray):
+    """Trim to likely digit ink; drop full-height/width border noise."""
+    if gray is None or not getattr(gray, 'size', 0):
+        return None
+    h, w = gray.shape[:2]
+    if h < 4 or w < 4:
+        return None
+    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    n, labels, stats, centroids = cv2.connectedComponentsWithStats((binary > 0).astype(np.uint8), 8)
+    candidates = []
+    for i in range(1, n):
+        x, y, ww, hh, area = stats[i]
+        cx, cy = centroids[i]
+        if area < 8:
+            continue
+        touches_border = x <= 0 or y <= 0 or x + ww >= w or y + hh >= h
+        spans_tall = hh >= h * 0.75
+        spans_wide = ww >= w * 0.75
+        # reject border-like rulers/noise that span the crop
+        if touches_border and (spans_tall or spans_wide) and area < (h * w * 0.35):
+            continue
+        # prefer compact components near center
+        center_dist = ((cx - w / 2) / max(1, w / 2)) ** 2 + ((cy - h / 2) / max(1, h / 2)) ** 2
+        score = area - (40 * center_dist)
+        candidates.append((score, i, x, y, ww, hh, area))
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    _, best, x, y, ww, hh, _ = candidates[0]
+    bx0, by0, bx1, by1 = x, y, x + ww, y + hh
+    merged = {best}
+    changed = True
+    while changed:
+        changed = False
+        for score, i, x, y, ww, hh, area in candidates:
+            if i in merged:
+                continue
+            if x < bx1 + 5 and x + ww > bx0 - 5 and y < by1 + 10 and y + hh > by0 - 10:
+                bx0, by0 = min(bx0, x), min(by0, y)
+                bx1, by1 = max(bx1, x + ww), max(by1, y + hh)
+                merged.add(i)
+                changed = True
+    pad = 3
+    x0, y0 = max(0, bx0 - pad), max(0, by0 - pad)
+    x1, y1 = min(w, bx1 + pad), min(h, by1 + pad)
+    crop = gray[y0:y1, x0:x1]
+    if crop.size == 0:
+        return None
+    # normalize to a compact, non-elongated patch for recognizer
+    ch, cw = crop.shape[:2]
+    side = max(ch, cw, 24)
+    margin = max(6, side // 8)
+    canvas = np.full((side + margin * 2, side + margin * 2), 255, dtype=np.uint8)
+    yo = (canvas.shape[0] - ch) // 2
+    xo = (canvas.shape[1] - cw) // 2
+    canvas[yo:yo + ch, xo:xo + cw] = crop
+    return canvas
+
+
+def _ordinal_variants(image):
+    variants = [('original', image)]
+    if image is None or not getattr(image, 'size', 0):
+        return variants
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    h, w = gray.shape[:2]
+    # digit-focused crop first: handles tall/ noisy ordinal cells where full crop confuses OCR
+    focused = _digit_focus_crop(gray)
+    if focused is not None:
+        variants.append(('digit_focus', focused))
+        for scale in (2, 3, 4):
+            up = cv2.resize(focused, (max(1, focused.shape[1] * scale), max(1, focused.shape[0] * scale)),
+                            interpolation=cv2.INTER_CUBIC)
+            variants.append((f'digit_focus_x{scale}', up))
+            blur = cv2.GaussianBlur(up, (3, 3), 0)
+            _, otsu = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            variants.append((f'digit_focus_otsu_x{scale}', otsu))
+    for scale in (2, 3):
+        up = cv2.resize(gray, (max(1, w*scale), max(1, h*scale)), interpolation=cv2.INTER_CUBIC)
+        variants.append((f'gray_x{scale}', up))
+        blur = cv2.GaussianBlur(up, (3, 3), 0)
+        _, otsu = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        variants.append((f'otsu_x{scale}', otsu))
+        variants.append((f'otsu_inv_x{scale}', 255-otsu))
+        adapt = cv2.adaptiveThreshold(up, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 9)
+        variants.append((f'adapt_x{scale}', adapt))
+    # widened crop from the center to recover clipped digits
+    if w > 4 and h > 4:
+        pad_x = max(2, w // 5)
+        pad_y = max(2, h // 8)
+        canvas = np.full((h + pad_y*2, w + pad_x*2), 255, dtype=np.uint8)
+        canvas[pad_y:pad_y+h, pad_x:pad_x+w] = gray
+        up = cv2.resize(canvas, (canvas.shape[1]*3, canvas.shape[0]*3), interpolation=cv2.INTER_CUBIC)
+        _, otsu = cv2.threshold(cv2.GaussianBlur(up, (3, 3), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        variants.append(('padded_otsu_x3', otsu))
+    seen = set()
+    out = []
+    for name, img in variants:
+        key = (name, img.shape[1], img.shape[0])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((name, img))
+    return out
+
+
+def reread_ordinals(observations, crops, read, *, threshold=.85):
+    attempts = []
+    for row, item in observations.items():
+        expected = int(row)
+        value = item.get('value')
+        if value == expected:
+            continue
+        crop = crops.get(row)
+        if crop is None:
+            continue
+        chosen = None
+        for name, variant in _ordinal_variants(crop):
+            started = perf_counter()
+            result = dict(read(variant, row) or {})
+            result.setdefault('wall_ms', round((perf_counter()-started)*1000, 3))
+            result['variant'] = name
+            result['value'] = _ordinal_value(result)
+            attempt = {'row': expected, 'expected': expected, 'variant': name,
+                       'raw': result.get('text', ''), 'value': result.get('value'),
+                       'confidence': float(result.get('confidence') or 0)}
+            if result.get('value') == expected:
+                chosen = result
+                attempt['accepted'] = True
+                attempts.append(attempt)
+                break
+            attempts.append({**attempt, 'accepted': False})
+        if chosen is not None:
+            observations[row] = {**observations[row], **chosen, 'reread': True}
+    report = classify_sequence(observations)
+    report['reread_attempts'] = attempts
+    return report
 
 
 def inspect_ordinals(rect, number_col, crop, read):

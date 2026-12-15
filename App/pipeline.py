@@ -375,7 +375,7 @@ def _process_route_body(data, profile, job_dir, rectify):
         message=f"Grid Maker · {geometry['route']} · {geometry['timings_ms']['internal_total']:.1f} мс"))
     def verify_ordinals():
         ordinal_start = time.perf_counter()
-        from .geometry.ordinal_grid_recovery import inspect_ordinals, save_ordinal_debug
+        from .geometry.ordinal_grid_recovery import inspect_ordinals, save_ordinal_debug, reread_ordinals
         from .ocr.engine import _LAST_REC_MODEL
         def _read_ordinal(cell, row):
             _t = time.perf_counter()
@@ -388,14 +388,24 @@ def _process_route_body(data, profile, job_dir, rectify):
         _ordinal_file = job_dir/'grid_ordinals.json'
         def _save_ordinals():
             _ordinal_file.write_text(json.dumps(_ordinal_trace,ensure_ascii=False,indent=2),encoding='utf-8')
-        if _ordinals['status'] == 'mismatch':
-            save_ordinal_debug(job_dir, _ordinals, _ordinal_crops)
-            _ordinal_trace["status"] = "review"
+        _final = _ordinals
+        _needs_reread = _ordinals['status'] != 'consistent' or bool(_ordinals.get('unknown'))
+        if _needs_reread:
+            _reread = reread_ordinals(_ordinals['observations'], _ordinal_crops, _read_ordinal)
+            _reread['elapsed_ms'] = round((time.perf_counter()-ordinal_start)*1000, 3)
+            _ordinal_trace['reread'] = {k:v for k,v in _reread.items() if k != 'observations'}
+            _ordinal_trace['attempts'] = _reread.get('reread_attempts', [])
+            _final = _reread
+        if _final['status'] == 'mismatch':
+            save_ordinal_debug(job_dir, _final, _ordinal_crops)
+            _ordinal_trace['status'] = 'review'
             geometry['warnings'].append('Печатные номера не совпадают с сеткой. Проверьте строки чека.')
-        _ordinal_trace['final'] = _ordinals
+        else:
+            _ordinal_trace['status'] = _final['status']
+        _ordinal_trace['final'] = _final
         geometry['printed_ordinals'] = _ordinal_trace
         _save_ordinals()
-        if _ordinal_trace['status'] == 'review' and _ordinal_trace['initial'].get('consistent_shift'):
+        if _ordinal_trace['status'] == 'review' and _final.get('consistent_shift'):
             raise ValueError('Печатная нумерация подтверждает пропуск строк, но восстановление сетки не подтверждено. '
                              'Подробности: grid_ordinals.json, problem_grid_numbers/initial.html')
         return round((time.perf_counter()-ordinal_start)*1000,3)
