@@ -90,7 +90,15 @@ def gamma(image):
 
 @_deep_timed("ocr", "App/ocr/text_selective.py:suspect")
 def suspect(text,score):
-    return not text.strip() or score<float(setting('OCR_TEXT_SELECTIVE_MIN_CONF','0.80')) or not re.search(r'\w|[¼½¾⅛⅜⅝⅞]',text) or bool(re.search(r'[/–-]$',text.strip()))
+    base = (not text.strip() or score<float(setting('OCR_TEXT_SELECTIVE_MIN_CONF','0.80'))
+            or not re.search(r'\w|[¼½¾⅛⅜⅝⅞]',text) or bool(re.search(r'[/–-]$',text.strip())))
+    if base: return True
+    # A single token that mixes Latin and Cyrillic letters is usually an OCR
+    # script confusion (for example 'Суclon' instead of 'Cyclon').
+    for token in re.findall(r'\w+', text or ''):
+        if re.search(r'[A-Za-z]', token) and re.search(r'[А-Яа-яЁё]', token):
+            return True
+    return False
 
 
 @_deep_timed("ocr", "App/ocr/text_selective.py:join")
@@ -163,6 +171,32 @@ def read_name(image,row_id,column_id,offset,*,primary,secondary,last_model,lock,
             with lock:r=primary(im)
             return dict(text=str(r.txts[0]) if r.txts else '',confidence=float(r.scores[0]) if r.txts else 0.,model_id=last_model(),route=route,wall_ms=(perf_counter()-t)*1000)
         first=recognize(prepared,'primary'); chosen=first;candidates=[first]
+        # On a suspect reading (including mixed Latin/Cyrillic script confusion),
+        # try the gamma variant and the V5 recognizer before accepting the line.
+        if suspect(chosen['text'],chosen['confidence']):
+            # Prefer the English recognizer for Latin-script lines; it is both
+            # faster and more accurate than V5 on names like 'Cyclon'.
+            try:
+                from .engine import _run_english_rec
+                with lock:
+                    r=_run_english_rec(crop)
+                en=dict(text=str(r.txts[0]) if r.txts else '',confidence=float(r.scores[0]) if r.txts else 0.,model_id='v5_english_mobile',route='english_rec_only',wall_ms=0)
+                candidates.append(en)
+                if en['text'].strip() and ((not suspect(en['text'],en['confidence']) and suspect(chosen['text'],chosen['confidence'])) or (suspect(en['text'],en['confidence'])==suspect(chosen['text'],chosen['confidence']) and en['confidence']>chosen['confidence']+.03)):
+                    chosen=en
+            except Exception:
+                pass
+            if suspect(chosen['text'],chosen['confidence']):
+                try:
+                    from .engine import _text_selective_v5
+                    with lock:
+                        r=_text_selective_v5(crop)
+                    v5=dict(text=str(r.txts[0]) if r.txts else '',confidence=float(r.scores[0]) if r.txts else 0.,model_id='v5_cyrillic_mobile',route='v5_rec_only',wall_ms=0)
+                    candidates.append(v5)
+                    if v5['text'].strip() and ((not suspect(v5['text'],v5['confidence']) and suspect(chosen['text'],chosen['confidence'])) or (suspect(v5['text'],v5['confidence'])==suspect(chosen['text'],chosen['confidence']) and v5['confidence']>chosen['confidence']+.03)):
+                        chosen=v5
+                except Exception:
+                    pass
         # F only: one alternative on a severe error, not on normal wrap hyphens.
         if mode=='F' and not any(len(v['candidates'])>1 for v in history) and (not first['text'].strip() or first['confidence']<.50):
             alt=recognize(crop,'original_retry');candidates.append(alt)

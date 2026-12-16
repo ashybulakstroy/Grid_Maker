@@ -52,7 +52,18 @@ def bands(image):
     m=cv2.subtract(m,cv2.morphologyEx(m,cv2.MORPH_OPEN,np.ones((1,max(3,int(g.shape[1]*.8))),np.uint8)))
     active=np.count_nonzero(m,axis=1)>=max(2,g.shape[1]*.015)
     edges=np.diff(np.r_[False,active,False].astype(np.int8))
-    return [[int(a),int(b)] for a,b in zip(np.flatnonzero(edges==1),np.flatnonzero(edges==-1)) if b-a>=4]
+    raw=[[int(a),int(b)] for a,b in zip(np.flatnonzero(edges==1),np.flatnonzero(edges==-1)) if b-a>=4]
+    if not raw: return []
+    heights=[b-a for a,b in raw if b-a>=3]
+    if not heights: return raw
+    glyph=float(np.median(heights))
+    merged=[]
+    for a,b in raw:
+        if merged and a-merged[-1][1]<=max(1,int(glyph*.10)):
+            merged[-1][1]=b
+        else:
+            merged.append([a,b])
+    return [[a,b] for a,b in merged if b-a>=max(3,int(glyph*.35))]
 
 def reasons(item, image, events, threshold=.8):
     t=str(item.get('text') or '').strip(); out=[]

@@ -54,7 +54,7 @@ set "LOG=logs\web_server.log"
 > "%LOG%" echo [%DATE% %TIME%] restart
 
 rem Change this line to "scripts\grid_server.py" if you prefer that entry point.
-set "START_CMD=.venv\Scripts\python.exe -m App"
+set "START_CMD=.venv\Scripts\python.exe -m App --no-reload"
 echo Starting: %START_CMD%
 start "Grid Maker Web" /min cmd /c "%START_CMD% >> %LOG% 2>&1"
 
